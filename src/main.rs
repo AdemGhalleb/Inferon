@@ -64,32 +64,96 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
-fn main() {
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-    eprintln!("Logs from your program will appear here!");
+fn embed(
+    ids: &[usize],
+    wte: &Tensor,
+    wpe: &Tensor,
+) -> Vec<Vec<f32>> {
+    let mut res = Vec::new();
+    let embed_dim = wte.shape[1] as usize;
 
-    // TODO: Uncomment the code below to pass the first stage
-    // let args: Vec<String> = env::args().collect();
-    // if args[1] == "inspect" {
-    //     let tensors = load_tensors(&args[2]);
-    //     let mut names: Vec<&String> = tensors.keys().collect();
-    //     names.sort();
-    //     let summaries: Vec<serde_json::Value> = names
-    //         .iter()
-    //         .map(|name| {
-    //             let tensor = &tensors[*name];
-    //             let first = &tensor.values[..tensor.values.len().min(4)];
-    //             serde_json::json!({
-    //                 "name": name,
-    //                 "dtype": tensor.dtype,
-    //                 "shape": tensor.shape,
-    //                 "first": first,
-    //             })
-    //         })
-    //         .collect();
-    //     println!("{}", serde_json::to_string(&summaries).unwrap());
-    // } else {
-    //     eprintln!("Unknown command {}", args[1]);
-    //     process::exit(1);
-    // }
+    for (i, &id) in ids.iter().enumerate() {
+        let token_start = id * embed_dim;
+        let position_start = i * embed_dim;
+
+        let mut embedding = vec![0.0; embed_dim];
+
+        for j in 0..embed_dim {
+            let token_value = wte.values[token_start + j];
+            let position_value = wpe.values[position_start + j];
+
+            embedding[j] = token_value + position_value;
+        }
+
+        res.push(embedding);
+    }
+
+    res
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let Some(command) = args.get(1) else {
+        eprintln!("Missing command");
+        process::exit(1);
+    };
+
+    if command == "inspect" {
+        let Some(path) = args.get(2) else {
+            eprintln!("Missing model file");
+            process::exit(1);
+        };
+
+        let tensors = load_tensors(path);
+        let mut names: Vec<&String> = tensors.keys().collect();
+        names.sort();
+        let summaries: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                let tensor = &tensors[*name];
+                let first = &tensor.values[..tensor.values.len().min(4)];
+                serde_json::json!({
+                    "name": name,
+                    "dtype": tensor.dtype,
+                    "shape": tensor.shape,
+                    "first": first,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&summaries).unwrap());
+    } 
+     else if command == "embed" {
+        // 1. Get file paths from CLI arguments
+        let Some(model_path) = args.get(2) else {
+            eprintln!("Missing model file");
+            process::exit(1);
+        };
+
+        let Some(ids_path) = args.get(3) else {
+            eprintln!("Missing IDs file");
+            process::exit(1);
+        };
+
+        // 2. Read token IDs
+        let ids_file = fs::read(ids_path).unwrap();
+        let ids: Vec<usize> = serde_json::from_slice(&ids_file).unwrap();
+
+        // 3. Load model tensors
+        let tensors = load_tensors(model_path);
+
+        let wte = tensors.get("wte.weight").unwrap();
+        let wpe = tensors.get("wpe.weight").unwrap();
+
+        // 4. Calculate embeddings
+        let result = embed(&ids, wte, wpe);
+
+        // 5. Print JSON output
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+
+    } 
+
+    else {
+        eprintln!("Unknown command {command}");
+        process::exit(1);
+    }
 }
