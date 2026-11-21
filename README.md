@@ -64,3 +64,98 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 
 That stage's instructions list the `config.json`, `ids.json`, and `tokens.json`
 to run it with.
+
+# Local synthetic test harness
+
+The synthetic harness validates the real Rust executable without private model
+weights or the CodeCrafters hosted runner. It is useful for every future stage:
+fixtures are generated deterministically, and each CLI result is checked against
+an independent Python reference implementation.
+
+## Requirements
+
+Only Python 3 is needed to generate fixtures. It uses the Python standard library;
+there are no third-party packages to install.
+
+On Windows PowerShell, verify Python is available with:
+
+```powershell
+python --version
+```
+
+If `python` is not available, install Python 3 and enable "Add python.exe to PATH",
+or use the Windows Python launcher (`py -3 --version`). The integration test accepts
+`python`, `python3`, or `py -3`.
+
+## Run all tests
+
+From the repository root:
+
+```powershell
+cargo test
+```
+
+`cargo test` first compiles the Rust binary, then runs unit tests and integration
+tests. Integration tests automatically run
+`scripts/generate_attention_fixtures.py`, write temporary fixtures, launch the
+compiled Rust executable, and compare stdout JSON using an absolute tolerance of
+`1e-4`. No network access is required.
+
+To generate fixture files for manual inspection:
+
+```powershell
+python scripts/generate_attention_fixtures.py --out tests\fixtures\attention
+```
+
+The generated cases cover the official 1-D example, nontrivial 2-D projections,
+causal masking, large-logit softmax stability, both biases, and layer 0 versus
+layer 1. The generator writes `config.json`, `input.json`, `model.safetensors`,
+and independent `expected*.json` files.
+
+## Fixture format
+
+`model.safetensors` is written in the actual binary safetensors layout: an 8-byte
+little-endian header length, an 8-byte-aligned UTF-8 JSON header, and consecutive
+little-endian F32 tensor data. Header shapes and byte offsets are validated by the
+Rust loader.
+
+All primary weights use explicit, reproducible values. The fixture script supports
+multiple attention layers and tensors named:
+
+- `h.L.attn.c_attn.weight`, shape `[n_embd, 3*n_embd]`
+- `h.L.attn.c_attn.bias`, shape `[3*n_embd]`
+- `h.L.attn.c_proj.weight`, shape `[n_embd, n_embd]`
+- `h.L.attn.c_proj.bias`, shape `[n_embd]`
+
+## Reference calculation
+
+The Python reference is intentionally separate from Rust code. It performs matrix
+projection, Q/K/V splitting, scaled dot products, causal masking, stable softmax,
+weighted value aggregation, and output projection. It does not call the Rust binary
+or reuse any Rust attention implementation.
+
+The attention CLI syntax is:
+
+```powershell
+.\target\debug\codecrafters-inference-engine.exe attn model.safetensors config.json 0 input.json
+```
+
+The output must be a JSON array of rows; malformed output, NaN, infinity, wrong
+row counts, wrong embedding dimensions, and values outside the tolerance fail the
+test.
+
+## Adding an attention fixture
+
+1. Add a case in `scripts/generate_attention_fixtures.py` using `write_case`.
+2. Supply deterministic matrices, biases, config values, and input rows.
+3. Let `attention` in the same script generate the independent expected JSON.
+4. Add or extend an integration test in `tests/attention_integration.rs` that
+   launches `attn` and calls `assert_close`.
+
+## Extending to future stages
+
+Keep stage fixtures in `tests/fixtures`, reusable generation in `scripts`, and
+independent calculations in the reference script or a dedicated reference module.
+Integration tests should always launch the compiled Rust executable and pass the
+same arguments used by CodeCrafters; unit tests should remain limited to isolated
+tensor and numerical operations.
