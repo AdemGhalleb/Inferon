@@ -29,10 +29,7 @@ fn python_command() -> (String, Vec<String>) {
 
 fn fixtures_dir(test_name: &str) -> PathBuf {
     let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "inferon-{test_name}-{}-{id}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("inferon-{test_name}-{}-{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -76,8 +73,7 @@ fn run_attn(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout.clone())
-        .expect("CLI stdout was not UTF-8");
+    let stdout = String::from_utf8(output.stdout.clone()).expect("CLI stdout was not UTF-8");
     let parsed: Vec<Vec<f64>> =
         serde_json::from_str(&stdout).expect("CLI stdout was not a JSON 2D number array");
     assert!(
@@ -89,20 +85,13 @@ fn run_attn(
 
 fn read_expected(fixtures: &Path, case_name: &str, filename: &str) -> Vec<Vec<f64>> {
     let path = fixtures.join(case_name).join(filename);
-    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap_or_else(|error| {
-        panic!("failed to parse expected JSON {}: {error}", path.display())
-    })
+    serde_json::from_slice(&fs::read(&path).unwrap())
+        .unwrap_or_else(|error| panic!("failed to parse expected JSON {}: {error}", path.display()))
 }
 
 fn assert_close(actual: &Vec<Vec<f64>>, expected: &Vec<Vec<f64>>, context: &str) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{context}: row count differs"
-    );
-    for (row_index, (actual_row, expected_row)) in
-        actual.iter().zip(expected.iter()).enumerate()
-    {
+    assert_eq!(actual.len(), expected.len(), "{context}: row count differs");
+    for (row_index, (actual_row, expected_row)) in actual.iter().zip(expected.iter()).enumerate() {
         assert_eq!(
             actual_row.len(),
             expected_row.len(),
@@ -139,8 +128,7 @@ fn nontrivial_qkv_projection_and_output_projection_match() {
 fn causal_mask_and_future_input_change_do_not_affect_earlier_rows() {
     let fixtures = fixtures_dir("causal");
     let (_, baseline) = run_attn(&fixtures, "C-causal-mask", 0, "input.json");
-    let (_, changed) =
-        run_attn(&fixtures, "C-causal-mask", 0, "input_changed.json");
+    let (_, changed) = run_attn(&fixtures, "C-causal-mask", 0, "input_changed.json");
     assert_close(
         &baseline,
         &read_expected(&fixtures, "C-causal-mask", "expected.json"),
@@ -177,10 +165,8 @@ fn c_attn_and_c_proj_biases_are_applied() {
 #[test]
 fn layer_selection_runs_distinct_layer_zero_and_one_weights() {
     let fixtures = fixtures_dir("layers");
-    let (_, layer_zero) =
-        run_attn(&fixtures, "F-layer-selection", 0, "input.json");
-    let (_, layer_one) =
-        run_attn(&fixtures, "F-layer-selection", 1, "input.json");
+    let (_, layer_zero) = run_attn(&fixtures, "F-layer-selection", 0, "input.json");
+    let (_, layer_one) = run_attn(&fixtures, "F-layer-selection", 1, "input.json");
     assert_close(
         &layer_zero,
         &read_expected(&fixtures, "F-layer-selection", "expected-layer-0.json"),
@@ -192,7 +178,10 @@ fn layer_selection_runs_distinct_layer_zero_and_one_weights() {
         "F-layer-1",
     );
     assert!(
-        layer_zero.iter().flatten().zip(layer_one.iter().flatten())
+        layer_zero
+            .iter()
+            .flatten()
+            .zip(layer_one.iter().flatten())
             .any(|(zero, one)| (zero - one).abs() > ABSOLUTE_TOLERANCE),
         "layer 0 and layer 1 outputs were identical"
     );

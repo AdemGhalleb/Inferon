@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process;
+use std::vec;
 
 /// One table of numbers from a safetensors file.
 #[derive(Debug)]
@@ -98,11 +99,7 @@ fn load_tensors(path: &str) -> anyhow::Result<HashMap<String, Tensor>> {
     Ok(tensors)
 }
 
-fn embed(
-    ids: &[usize],
-    wte: &Tensor,
-    wpe: &Tensor,
-) -> Vec<Vec<f32>> {
+fn embed(ids: &[usize], wte: &Tensor, wpe: &Tensor) -> Vec<Vec<f32>> {
     let mut res = Vec::new();
     let embed_dim = wte.shape[1] as usize;
 
@@ -167,13 +164,25 @@ fn tensor_1d<'a>(
 }
 
 fn linear(input: &[Vec<f32>], weight: &Tensor, bias: &Tensor) -> anyhow::Result<Vec<Vec<f32>>> {
+    if weight.shape.len() != 2 {
+        anyhow::bail!("weight must be a 2D tensor");
+    }
+    if weight.dtype != "F32" || bias.dtype != "F32" {
+        anyhow::bail!("weight and bias must have dtype F32");
+    }
     let input_dim = weight.shape[0] as usize;
     let output_dim = weight.shape[1] as usize;
+    if weight.values.len() != input_dim * output_dim {
+        anyhow::bail!("weight tensor has inconsistent dimensions");
+    }
+    if bias.shape.len() != 1 {
+        anyhow::bail!("bias must be a 1D tensor");
+    }
     if bias.shape != vec![output_dim as u64] {
-        anyhow::bail!(
-            "bias has shape {:?}, expected [{output_dim}]",
-            bias.shape
-        );
+        anyhow::bail!("bias has shape {:?}, expected [{output_dim}]", bias.shape);
+    }
+    if bias.values.len() != output_dim {
+        anyhow::bail!("bias tensor has inconsistent dimensions");
     }
     let mut output = Vec::with_capacity(input.len());
     for row in input {
@@ -275,9 +284,10 @@ fn attention(
 }
 
 fn read_config(path: &str) -> anyhow::Result<(usize, usize, usize, usize)> {
-    let config: serde_json::Value = serde_json::from_slice(&fs::read(path).map_err(
-        |error| anyhow::anyhow!("failed to read config {path}: {error}"),
-    )?)
+    let config: serde_json::Value = serde_json::from_slice(
+        &fs::read(path)
+            .map_err(|error| anyhow::anyhow!("failed to read config {path}: {error}"))?,
+    )
     .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
     let field = |name: &str| {
         config[name]
@@ -285,7 +295,12 @@ fn read_config(path: &str) -> anyhow::Result<(usize, usize, usize, usize)> {
             .map(|value| value as usize)
             .ok_or_else(|| anyhow::anyhow!("config field {name} must be a nonnegative integer"))
     };
-    Ok((field("n_embd")?, field("n_head")?, field("n_layer")?, field("n_positions")?))
+    Ok((
+        field("n_embd")?,
+        field("n_head")?,
+        field("n_layer")?,
+        field("n_positions")?,
+    ))
 }
 
 fn require_attention_tensors(
@@ -294,11 +309,145 @@ fn require_attention_tensors(
     n_embd: usize,
 ) -> anyhow::Result<(&Tensor, &Tensor, &Tensor, &Tensor)> {
     let prefix = format!("h.{layer}.attn.");
-    let c_attn_weight = tensor_2d(tensors, &format!("{prefix}c_attn.weight"), n_embd, 3 * n_embd)?;
+    let c_attn_weight = tensor_2d(
+        tensors,
+        &format!("{prefix}c_attn.weight"),
+        n_embd,
+        3 * n_embd,
+    )?;
     let c_attn_bias = tensor_1d(tensors, &format!("{prefix}c_attn.bias"), 3 * n_embd)?;
     let c_proj_weight = tensor_2d(tensors, &format!("{prefix}c_proj.weight"), n_embd, n_embd)?;
     let c_proj_bias = tensor_1d(tensors, &format!("{prefix}c_proj.bias"), n_embd)?;
     Ok((c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias))
+}
+fn layer_norm(input: &[f32], weight: &Tensor, bias: &Tensor) -> Vec<f32> {
+    let epsilon = 1e-5;
+    let mean: f32 = input.iter().sum::<f32>() / input.len() as f32;
+    let variance: f32 = input.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / input.len() as f32;
+    let std_dev = (variance + epsilon).sqrt();
+
+    input
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let normalized = (x - mean) / std_dev;
+            normalized * weight.values[i] + bias.values[i]
+        })
+        .collect()
+}
+fn block(
+    input: &Tensor,
+    n_embd: usize,
+    n_head: usize,
+    c_attn_weight: &Tensor,
+    c_attn_bias: &Tensor,
+    c_proj_weight: &Tensor,
+    c_proj_bias: &Tensor,
+    ln_1_weight: &Tensor,
+    ln_1_bias: &Tensor,
+) -> anyhow::Result<Tensor> {
+    // 1. Validate the input tensor.
+    if input.shape.len() != 2 {
+        anyhow::bail!("input must be a 2D tensor");
+    }
+
+    if n_embd == 0 {
+        anyhow::bail!("embedding dimension must be positive");
+    }
+    if input.shape[1] != n_embd as u64 {
+        anyhow::bail!("invalid embedding dimension");
+    }
+
+    let n_tokens = usize::try_from(input.shape[0])
+        .map_err(|_| anyhow::anyhow!("input sequence dimension is too large"))?;
+    if n_tokens == 0 {
+        anyhow::bail!("input sequence must not be empty");
+    }
+
+    let expected_values = n_tokens
+        .checked_mul(n_embd)
+        .ok_or_else(|| anyhow::anyhow!("input dimensions overflow"))?;
+    if input.values.len() != expected_values {
+        anyhow::bail!("input tensor has inconsistent dimensions");
+    }
+    if n_head == 0 {
+        anyhow::bail!("n_head must be positive");
+    }
+    if n_embd % n_head != 0 {
+        anyhow::bail!("n_embd ({n_embd}) must be divisible by n_head ({n_head})");
+    }
+    if ln_1_weight.shape != vec![n_embd as u64]
+        || ln_1_weight.values.len() != n_embd
+        || ln_1_weight.dtype != "F32"
+    {
+        anyhow::bail!("ln_1_weight must be a F32 tensor with shape [{n_embd}]");
+    }
+    if ln_1_bias.shape != vec![n_embd as u64]
+        || ln_1_bias.values.len() != n_embd
+        || ln_1_bias.dtype != "F32"
+    {
+        anyhow::bail!("ln_1_bias must be a F32 tensor with shape [{n_embd}]");
+    }
+
+    // 2. Apply LayerNorm independently to each token.
+    let mut normalized_input = Tensor {
+        dtype: input.dtype.clone(),
+        shape: input.shape.clone(),
+        values: vec![0.0; input.values.len()],
+    };
+
+    for i in 0..n_tokens {
+        let start = i * n_embd;
+        let end = start + n_embd;
+
+        let row = &input.values[start..end];
+
+        let normalized = layer_norm(row, ln_1_weight, ln_1_bias);
+
+        normalized_input.values[start..end].copy_from_slice(&normalized);
+    }
+
+    // 3. Convert the normalized tensor into rows for attention.
+    let normalized_rows: Vec<Vec<f32>> = normalized_input
+        .values
+        .chunks_exact(n_embd)
+        .map(|row| row.to_vec())
+        .collect();
+
+    // 4. Apply causal multi-head attention to the entire sequence.
+    let attention_output = attention(
+        &normalized_rows,
+        n_embd,
+        n_head,
+        c_attn_weight,
+        c_attn_bias,
+        c_proj_weight,
+        c_proj_bias,
+    )?;
+
+    // 5. Validate attention output dimensions.
+    if attention_output.len() != n_tokens || attention_output.iter().any(|row| row.len() != n_embd)
+    {
+        anyhow::bail!("attention output shape does not match input shape");
+    }
+
+    // 6. Flatten attention output.
+    let attention_values: Vec<f32> = attention_output.into_iter().flatten().collect();
+
+    // 7. Residual connection: original input + attention output.
+    let output_values: Vec<f32> = input
+        .values
+        .iter()
+        .zip(attention_values.iter())
+        .map(|(&original, &attended)| original + attended)
+        .collect();
+
+    // 8. Return the resulting tensor.
+    Ok(Tensor {
+        dtype: input.dtype.clone(),
+        shape: input.shape.clone(),
+        values: output_values,
+    })
 }
 
 fn main() {
@@ -337,8 +486,7 @@ fn main() {
             })
             .collect();
         println!("{}", serde_json::to_string(&summaries).unwrap());
-    } 
-     else if command == "embed" {
+    } else if command == "embed" {
         // 1. Get file paths from CLI arguments
         let Some(model_path) = args.get(2) else {
             eprintln!("Missing model file");
@@ -371,9 +519,7 @@ fn main() {
 
         // 5. Print JSON output
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
-
-    }
-    else if command == "attn" {
+    } else if command == "attn" {
         let Some(model_path) = args.get(2) else {
             eprintln!("Missing model file");
             process::exit(1);
@@ -420,8 +566,7 @@ fn main() {
             .and_then(|bytes| {
                 serde_json::from_slice(&bytes)
                     .map_err(|error| anyhow::anyhow!("invalid input JSON: {error}"))
-            })
-        {
+            }) {
             Ok(input) => input,
             Err(error) => {
                 eprintln!("{error}");
@@ -459,9 +604,7 @@ fn main() {
             }
         };
         println!("{}", serde_json::to_string(&result).unwrap());
-    }
-
-    else {
+    } else {
         eprintln!("Unknown command {command}");
         process::exit(1);
     }
@@ -519,7 +662,10 @@ mod tests {
     #[test]
     fn tensor_shape_validation_rejects_wrong_shape() {
         let mut tensors = HashMap::new();
-        tensors.insert("h.0.attn.c_attn.weight".to_string(), tensor(&[2, 5], &[0.0; 10]));
+        tensors.insert(
+            "h.0.attn.c_attn.weight".to_string(),
+            tensor(&[2, 5], &[0.0; 10]),
+        );
         let error = require_attention_tensors(&tensors, 0, 2).unwrap_err();
         assert!(error.to_string().contains("expected [2, 6]"));
     }
@@ -529,5 +675,238 @@ mod tests {
         let mut scores = vec![1.0_f32, f32::NEG_INFINITY, f32::NEG_INFINITY];
         softmax(&mut scores);
         assert_eq!(scores, vec![1.0, 0.0, 0.0]);
+    }
+
+    fn assert_close_f32(actual: &[f32], expected: &[f32], tolerance: f32) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected.iter()) {
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    fn attention_weights(n_embd: usize) -> (Tensor, Tensor, Tensor, Tensor) {
+        let c_attn_weight = tensor(
+            &[n_embd as u64, (3 * n_embd) as u64],
+            &vec![0.0; n_embd * 3 * n_embd],
+        );
+        let c_attn_bias = tensor(&[(3 * n_embd) as u64], &vec![0.0; 3 * n_embd]);
+        let c_proj_weight = tensor(&[n_embd as u64, n_embd as u64], &vec![0.0; n_embd * n_embd]);
+        let c_proj_bias = tensor(&[n_embd as u64], &vec![0.0; n_embd]);
+        (c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias)
+    }
+
+    fn block_ln_weights(n_embd: usize) -> (Tensor, Tensor) {
+        (
+            tensor(&[n_embd as u64], &vec![1.0; n_embd]),
+            tensor(&[n_embd as u64], &vec![0.0; n_embd]),
+        )
+    }
+
+    #[test]
+    fn block_layer_norm_normalizes_each_token_without_mutating_input() {
+        let input = tensor(&[2, 2], &[1.0, 3.0, 10.0, 14.0]);
+        let original = input.values.clone();
+        let (ln_weight, ln_bias) = block_ln_weights(2);
+        let (c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias) = attention_weights(2);
+
+        let output = block(
+            &input,
+            2,
+            1,
+            &c_attn_weight,
+            &c_attn_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+            &ln_weight,
+            &ln_bias,
+        )
+        .unwrap();
+
+        assert_eq!(input.values, original);
+        assert_eq!(output.shape, input.shape);
+        assert_eq!(output.dtype, input.dtype);
+        assert!(output.values.iter().all(|value| value.is_finite()));
+
+        // Zero attention output in this controlled setup makes the residual input.
+        assert_close_f32(&output.values, &original, 1e-5);
+        let first = layer_norm(&input.values[0..2], &ln_weight, &ln_bias);
+        let second = layer_norm(&input.values[2..4], &ln_weight, &ln_bias);
+        assert_close_f32(&first, &[-0.999995, 0.999995], 1e-4);
+        assert_close_f32(&second, &[-0.9999988, 0.9999988], 1e-4);
+    }
+
+    #[test]
+    fn block_single_token_and_residual_use_original_input() {
+        let input = tensor(&[1, 2], &[2.0, 4.0]);
+        let (ln_weight, ln_bias) = block_ln_weights(2);
+        let (c_attn_weight, c_attn_bias, mut c_proj_weight, mut c_proj_bias) = attention_weights(2);
+        c_proj_weight.values = vec![0.0; 4];
+        c_proj_bias.values = vec![0.25, -0.5];
+
+        let output = block(
+            &input,
+            2,
+            1,
+            &c_attn_weight,
+            &c_attn_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+            &ln_weight,
+            &ln_bias,
+        )
+        .unwrap();
+        assert_close_f32(&output.values, &[2.25, 3.5], 1e-5);
+    }
+
+    #[test]
+    fn block_multi_token_multiple_heads_preserves_shape_and_is_finite() {
+        let input = tensor(
+            &[3, 4],
+            &[1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 5.0, 4.0, 3.0, 2.0],
+        );
+        let (ln_weight, ln_bias) = block_ln_weights(4);
+        let (c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias) = attention_weights(4);
+
+        let output = block(
+            &input,
+            4,
+            2,
+            &c_attn_weight,
+            &c_attn_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+            &ln_weight,
+            &ln_bias,
+        )
+        .unwrap();
+        assert_eq!(output.shape, vec![3, 4]);
+        assert_eq!(output.values.len(), input.values.len());
+        assert_eq!(output.dtype, "F32");
+        assert!(output.values.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn block_causal_mask_ignores_future_tokens_at_earlier_rows() {
+        let baseline = tensor(&[2, 2], &[1.0, 3.0, 2.0, 4.0]);
+        let changed = tensor(&[2, 2], &[1.0, 3.0, 100.0, 101.0]);
+        let (ln_weight, ln_bias) = block_ln_weights(2);
+        let c_attn_weight = tensor(
+            &[2, 6],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        );
+        let c_attn_bias = tensor(&[6], &[0.0; 6]);
+        let c_proj_weight = tensor(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let c_proj_bias = tensor(&[2], &[0.0, 0.0]);
+
+        let baseline_output = block(
+            &baseline,
+            2,
+            1,
+            &c_attn_weight,
+            &c_attn_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+            &ln_weight,
+            &ln_bias,
+        )
+        .unwrap();
+        let changed_output = block(
+            &changed,
+            2,
+            1,
+            &c_attn_weight,
+            &c_attn_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+            &ln_weight,
+            &ln_bias,
+        )
+        .unwrap();
+
+        assert_close_f32(
+            &baseline_output.values[0..2],
+            &changed_output.values[0..2],
+            1e-5,
+        );
+    }
+
+    #[test]
+    fn block_rejects_invalid_input_and_configuration() {
+        let good_ln = block_ln_weights(2);
+        let weights = attention_weights(2);
+
+        let non_2d = tensor(&[4], &[1.0, 2.0, 3.0, 4.0]);
+        assert!(
+            block(
+                &non_2d, 2, 1, &weights.0, &weights.1, &weights.2, &weights.3, &good_ln.0,
+                &good_ln.1
+            )
+            .is_err()
+        );
+
+        let zero_embd = tensor(&[1, 0], &[]);
+        assert!(
+            block(
+                &zero_embd, 0, 1, &weights.0, &weights.1, &weights.2, &weights.3, &good_ln.0,
+                &good_ln.1
+            )
+            .is_err()
+        );
+
+        let inconsistent = tensor(&[2, 2], &[1.0, 2.0, 3.0]);
+        assert!(
+            block(
+                &inconsistent,
+                2,
+                1,
+                &weights.0,
+                &weights.1,
+                &weights.2,
+                &weights.3,
+                &good_ln.0,
+                &good_ln.1
+            )
+            .is_err()
+        );
+
+        let good = tensor(&[1, 2], &[1.0, 2.0]);
+        assert!(
+            block(
+                &good, 2, 0, &weights.0, &weights.1, &weights.2, &weights.3, &good_ln.0, &good_ln.1
+            )
+            .is_err()
+        );
+        assert!(
+            block(
+                &good, 2, 3, &weights.0, &weights.1, &weights.2, &weights.3, &good_ln.0, &good_ln.1
+            )
+            .is_err()
+        );
+
+        let bad_weight = tensor(&[3], &[1.0, 1.0, 1.0]);
+        assert!(
+            block(
+                &good,
+                2,
+                1,
+                &weights.0,
+                &weights.1,
+                &weights.2,
+                &weights.3,
+                &bad_weight,
+                &good_ln.1
+            )
+            .is_err()
+        );
+        let bad_bias = tensor(&[1, 2], &[0.0, 0.0]);
+        assert!(
+            block(
+                &good, 2, 1, &weights.0, &weights.1, &weights.2, &weights.3, &good_ln.0, &bad_bias
+            )
+            .is_err()
+        );
     }
 }
