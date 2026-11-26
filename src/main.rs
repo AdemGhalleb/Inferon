@@ -283,6 +283,36 @@ fn attention(
     linear(&context, c_proj_weight, c_proj_bias)
 }
 
+fn gelu(value: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
+    0.5 * value * (1.0 + (SQRT_2_OVER_PI * (value + 0.044715 * value * value * value)).tanh())
+}
+
+fn mlp(
+    input: &[Vec<f32>],
+    n_embd: usize,
+    c_fc_weight: &Tensor,
+    c_fc_bias: &Tensor,
+    c_proj_weight: &Tensor,
+    c_proj_bias: &Tensor,
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    if n_embd == 0 {
+        anyhow::bail!("embedding dimension must be positive");
+    }
+
+    let hidden = linear(input, c_fc_weight, c_fc_bias)?;
+    let n_inner = c_fc_weight.shape[1] as usize;
+    let mut activated = Vec::with_capacity(hidden.len());
+    for row in hidden {
+        if row.len() != n_inner {
+            anyhow::bail!("MLP hidden dimension does not match c_fc.weight");
+        }
+        activated.push(row.into_iter().map(gelu).collect());
+    }
+
+    linear(&activated, c_proj_weight, c_proj_bias)
+}
+
 fn read_config(path: &str) -> anyhow::Result<(usize, usize, usize, usize)> {
     let config: serde_json::Value = serde_json::from_slice(
         &fs::read(path)
@@ -319,6 +349,37 @@ fn require_attention_tensors(
     let c_proj_weight = tensor_2d(tensors, &format!("{prefix}c_proj.weight"), n_embd, n_embd)?;
     let c_proj_bias = tensor_1d(tensors, &format!("{prefix}c_proj.bias"), n_embd)?;
     Ok((c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias))
+}
+
+fn read_n_inner(config_path: &str, n_embd: usize) -> anyhow::Result<usize> {
+    let config: serde_json::Value = serde_json::from_slice(
+        &fs::read(config_path)
+            .map_err(|error| anyhow::anyhow!("failed to read config {config_path}: {error}"))?,
+    )
+    .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
+    match config.get("n_inner") {
+        Some(value) => value
+            .as_u64()
+            .map(|inner| inner as usize)
+            .ok_or_else(|| anyhow::anyhow!("config field n_inner must be a nonnegative integer")),
+        None => n_embd
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("n_inner overflow")),
+    }
+}
+
+fn require_mlp_tensors(
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+    n_embd: usize,
+    n_inner: usize,
+) -> anyhow::Result<(&Tensor, &Tensor, &Tensor, &Tensor)> {
+    let prefix = format!("h.{layer}.mlp.");
+    let c_fc_weight = tensor_2d(tensors, &format!("{prefix}c_fc.weight"), n_embd, n_inner)?;
+    let c_fc_bias = tensor_1d(tensors, &format!("{prefix}c_fc.bias"), n_inner)?;
+    let c_proj_weight = tensor_2d(tensors, &format!("{prefix}c_proj.weight"), n_inner, n_embd)?;
+    let c_proj_bias = tensor_1d(tensors, &format!("{prefix}c_proj.bias"), n_embd)?;
+    Ok((c_fc_weight, c_fc_bias, c_proj_weight, c_proj_bias))
 }
 fn layer_norm(input: &[f32], weight: &Tensor, bias: &Tensor) -> Vec<f32> {
     let epsilon = 1e-5;
@@ -604,6 +665,110 @@ fn main() {
             }
         };
         println!("{}", serde_json::to_string(&result).unwrap());
+    } else if command == "mlp" {
+        let Some(model_path) = args.get(2) else {
+            eprintln!("Missing model file");
+            process::exit(1);
+        };
+        let Some(config_path) = args.get(3) else {
+            eprintln!("Missing config file");
+            process::exit(1);
+        };
+        let Some(layer_text) = args.get(4) else {
+            eprintln!("Missing layer index");
+            process::exit(1);
+        };
+        let Some(input_path) = args.get(5) else {
+            eprintln!("Missing input file");
+            process::exit(1);
+        };
+        let layer: usize = match layer_text.parse() {
+            Ok(layer) => layer,
+            Err(error) => {
+                eprintln!("invalid layer index: {error}");
+                process::exit(1);
+            }
+        };
+        let (n_embd, _n_head, n_layer, n_positions) = match read_config(config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        if layer >= n_layer {
+            eprintln!("layer {layer} is outside n_layer={n_layer}");
+            process::exit(1);
+        }
+        let n_inner = match read_n_inner(config_path, n_embd) {
+            Ok(n_inner) => n_inner,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        if n_inner == 0 {
+            eprintln!("n_inner must be positive");
+            process::exit(1);
+        }
+        let tensors = match load_tensors(model_path) {
+            Ok(tensors) => tensors,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let input: Vec<Vec<f32>> = match fs::read(input_path)
+            .map_err(|error| anyhow::anyhow!("failed to read input {input_path}: {error}"))
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| anyhow::anyhow!("invalid input JSON: {error}"))
+            }) {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        if input.len() > n_positions {
+            eprintln!(
+                "input has {} positions, exceeding n_positions={n_positions}",
+                input.len()
+            );
+            process::exit(1);
+        }
+        for (row_index, row) in input.iter().enumerate() {
+            if row.len() != n_embd {
+                eprintln!(
+                    "input row {row_index} has embedding dimension {}, expected {n_embd}",
+                    row.len()
+                );
+                process::exit(1);
+            }
+        }
+        let (c_fc_weight, c_fc_bias, c_proj_weight, c_proj_bias) =
+            match require_mlp_tensors(&tensors, layer, n_embd, n_inner) {
+                Ok(tensors) => tensors,
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+            };
+        let result = match mlp(
+            &input,
+            n_embd,
+            c_fc_weight,
+            c_fc_bias,
+            c_proj_weight,
+            c_proj_bias,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        println!("{}", serde_json::to_string(&result).unwrap());
     } else {
         eprintln!("Unknown command {command}");
         process::exit(1);
@@ -637,6 +802,40 @@ mod tests {
         let sum: f32 = scores.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5);
         assert!(scores.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn gelu_matches_known_values() {
+        assert!(gelu(0.0).abs() < 1e-6);
+        assert!((gelu(1.0) - 0.84119199).abs() < 1e-5);
+        assert!((gelu(-1.0) - -0.15880801).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mlp_expands_activates_and_projects() {
+        let c_fc_weight = tensor(&[2, 3], &[1.0, 0.0, -1.0, 0.0, 1.0, 1.0]);
+        let c_fc_bias = tensor(&[3], &[0.0, 0.0, 0.0]);
+        let c_proj_weight = tensor(&[3, 2], &[1.0, 0.0, 0.0, 1.0, 1.0, -1.0]);
+        let c_proj_bias = tensor(&[2], &[0.1, -0.2]);
+
+        let output = mlp(
+            &[vec![1.0, 2.0]],
+            2,
+            &c_fc_weight,
+            &c_fc_bias,
+            &c_proj_weight,
+            &c_proj_bias,
+        )
+        .unwrap();
+
+        let hidden_0 = gelu(1.0);
+        let hidden_1 = gelu(2.0);
+        let hidden_2 = gelu(1.0);
+        assert_close_f32(
+            &output[0],
+            &[hidden_0 + hidden_2 + 0.1, hidden_1 - hidden_2 - 0.2],
+            1e-5,
+        );
     }
 
     #[test]
