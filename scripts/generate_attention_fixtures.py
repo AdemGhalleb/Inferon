@@ -68,6 +68,19 @@ def attention(input_rows, n_embd, n_head, c_attn_weight, c_attn_bias,
     return linear(context, c_proj_weight, c_proj_bias)
 
 
+def gelu(value):
+    return 0.5 * value * (
+        1.0 + math.tanh(math.sqrt(2.0 / math.pi) * (value + 0.044715 * value ** 3))
+    )
+
+
+def mlp(input_rows, n_embd, c_fc_weight, c_fc_bias,
+        c_proj_weight, c_proj_bias):
+    expanded = linear(input_rows, c_fc_weight, c_fc_bias)
+    activated = [[gelu(value) for value in row] for row in expanded]
+    return linear(activated, c_proj_weight, c_proj_bias)
+
+
 def write_safetensors(path, tensors):
     for name, (shape, values) in tensors.items():
         element_count = math.prod(shape)
@@ -324,7 +337,54 @@ def main():
             json.dumps(expected) + "\n", encoding="utf-8"
         )
 
-    print(f"Generated deterministic attention fixtures under {root}")
+    mlp_case = root / "G-mlp"
+    mlp_case.mkdir(exist_ok=True)
+    mlp_n_embd = 2
+    mlp_n_inner = 3
+    mlp_config = {
+        "n_embd": mlp_n_embd,
+        "n_head": 1,
+        "n_layer": 1,
+        "n_positions": n_positions,
+        "n_inner": mlp_n_inner,
+        "vocab_size": 50257,
+    }
+    (mlp_case / "config.json").write_text(
+        json.dumps(mlp_config, indent=2) + "\n", encoding="utf-8"
+    )
+    mlp_input = [[1.0, 2.0], [-1.0, 0.5], [3.0, -2.0]]
+    (mlp_case / "input.json").write_text(
+        json.dumps(mlp_input) + "\n", encoding="utf-8"
+    )
+    mlp_tensors = {
+        "h.0.mlp.c_fc.weight": ([2, 3], [
+            1.0, 0.0, -1.0,
+            0.0, 1.0, 1.0,
+        ]),
+        "h.0.mlp.c_fc.bias": ([3], [0.1, -0.2, 0.3]),
+        "h.0.mlp.c_proj.weight": ([3, 2], [
+            1.0, 0.5,
+            -0.25, 1.5,
+            0.75, -1.0,
+        ]),
+        "h.0.mlp.c_proj.bias": ([2], [0.2, -0.1]),
+    }
+    write_safetensors(mlp_case / "model.safetensors", mlp_tensors)
+    c_fc_weight = weight_matrix(mlp_tensors["h.0.mlp.c_fc.weight"])
+    c_proj_weight = weight_matrix(mlp_tensors["h.0.mlp.c_proj.weight"])
+    mlp_expected = mlp(
+        mlp_input,
+        mlp_n_embd,
+        c_fc_weight,
+        mlp_tensors["h.0.mlp.c_fc.bias"][1],
+        c_proj_weight,
+        mlp_tensors["h.0.mlp.c_proj.bias"][1],
+    )
+    (mlp_case / "expected.json").write_text(
+        json.dumps(mlp_expected) + "\n", encoding="utf-8"
+    )
+
+    print(f"Generated deterministic attention/MLP fixtures under {root}")
 
 
 if __name__ == "__main__":
