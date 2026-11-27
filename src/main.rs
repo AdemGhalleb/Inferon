@@ -313,6 +313,63 @@ fn mlp(
     linear(&activated, c_proj_weight, c_proj_bias)
 }
 
+fn logits(
+    input: &[Vec<f32>],
+    n_embd: usize,
+    wte: &Tensor,
+    ln_f_weight: &Tensor,
+    ln_f_bias: &Tensor,
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    if n_embd == 0 {
+        anyhow::bail!("embedding dimension must be positive");
+    }
+    if wte.dtype != "F32" || wte.shape.len() != 2 || wte.shape[1] != n_embd as u64 {
+        anyhow::bail!("wte.weight must be an F32 tensor with shape [vocab_size, {n_embd}]");
+    }
+    let vocab_size = usize::try_from(wte.shape[0])
+        .map_err(|_| anyhow::anyhow!("vocabulary size is too large"))?;
+    let expected_wte_values = vocab_size
+        .checked_mul(n_embd)
+        .ok_or_else(|| anyhow::anyhow!("wte.weight dimensions overflow"))?;
+    if wte.values.len() != expected_wte_values {
+        anyhow::bail!("wte.weight has inconsistent dimensions");
+    }
+    if ln_f_weight.dtype != "F32"
+        || ln_f_weight.shape != vec![n_embd as u64]
+        || ln_f_weight.values.len() != n_embd
+    {
+        anyhow::bail!("ln_f.weight must be an F32 tensor with shape [{n_embd}]");
+    }
+    if ln_f_bias.dtype != "F32"
+        || ln_f_bias.shape != vec![n_embd as u64]
+        || ln_f_bias.values.len() != n_embd
+    {
+        anyhow::bail!("ln_f.bias must be an F32 tensor with shape [{n_embd}]");
+    }
+
+    let mut output = Vec::with_capacity(input.len());
+    for row in input {
+        if row.len() != n_embd {
+            anyhow::bail!(
+                "input embedding dimension is {}, expected {n_embd}",
+                row.len()
+            );
+        }
+        let normalized = layer_norm(row, ln_f_weight, ln_f_bias);
+        let mut row_logits = Vec::with_capacity(vocab_size);
+        for token_id in 0..vocab_size {
+            let token_start = token_id * n_embd;
+            let mut value = 0.0_f32;
+            for dim in 0..n_embd {
+                value += normalized[dim] * wte.values[token_start + dim];
+            }
+            row_logits.push(value);
+        }
+        output.push(row_logits);
+    }
+    Ok(output)
+}
+
 fn read_config(path: &str) -> anyhow::Result<(usize, usize, usize, usize)> {
     let config: serde_json::Value = serde_json::from_slice(
         &fs::read(path)
@@ -366,6 +423,33 @@ fn read_n_inner(config_path: &str, n_embd: usize) -> anyhow::Result<usize> {
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("n_inner overflow")),
     }
+}
+
+fn read_vocab_size(config_path: &str) -> anyhow::Result<usize> {
+    let config: serde_json::Value = serde_json::from_slice(
+        &fs::read(config_path)
+            .map_err(|error| anyhow::anyhow!("failed to read config {config_path}: {error}"))?,
+    )
+    .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
+    let vocab_size = config["vocab_size"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| anyhow::anyhow!("config field vocab_size must be a nonnegative integer"))?;
+    if vocab_size == 0 {
+        anyhow::bail!("config field vocab_size must be positive");
+    }
+    Ok(vocab_size)
+}
+
+fn require_logits_tensors(
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    vocab_size: usize,
+) -> anyhow::Result<(&Tensor, &Tensor, &Tensor)> {
+    let wte = tensor_2d(tensors, "wte.weight", vocab_size, n_embd)?;
+    let ln_f_weight = tensor_1d(tensors, "ln_f.weight", n_embd)?;
+    let ln_f_bias = tensor_1d(tensors, "ln_f.bias", n_embd)?;
+    Ok((wte, ln_f_weight, ln_f_bias))
 }
 
 fn require_mlp_tensors(
@@ -762,6 +846,75 @@ fn main() {
             c_proj_weight,
             c_proj_bias,
         ) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        println!("{}", serde_json::to_string(&result).unwrap());
+    } else if command == "logits" {
+        let Some(model_path) = args.get(2) else {
+            eprintln!("Missing model file");
+            process::exit(1);
+        };
+        let Some(config_path) = args.get(3) else {
+            eprintln!("Missing config file");
+            process::exit(1);
+        };
+        let Some(input_path) = args.get(4) else {
+            eprintln!("Missing input file");
+            process::exit(1);
+        };
+        let (n_embd, _n_head, _n_layer, n_positions) = match read_config(config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let vocab_size = match read_vocab_size(config_path) {
+            Ok(vocab_size) => vocab_size,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let tensors = match load_tensors(model_path) {
+            Ok(tensors) => tensors,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let input: Vec<Vec<f32>> = match fs::read(input_path)
+            .map_err(|error| anyhow::anyhow!("failed to read input {input_path}: {error}"))
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| anyhow::anyhow!("invalid input JSON: {error}"))
+            }) {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        if input.len() > n_positions {
+            eprintln!(
+                "input has {} positions, exceeding n_positions={n_positions}",
+                input.len()
+            );
+            process::exit(1);
+        }
+        let (wte, ln_f_weight, ln_f_bias) =
+            match require_logits_tensors(&tensors, n_embd, vocab_size) {
+                Ok(tensors) => tensors,
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+            };
+        let result = match logits(&input, n_embd, wte, ln_f_weight, ln_f_bias) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("{error}");
