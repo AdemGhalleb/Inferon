@@ -113,6 +113,29 @@ fn run_mlp(fixtures: &Path, case_name: &str, layer: usize) -> Vec<Vec<f64>> {
     parsed
 }
 
+fn run_logits(fixtures: &Path, case_name: &str) -> Vec<Vec<f64>> {
+    let case_dir = fixtures.join(case_name);
+    let binary = env!("CARGO_BIN_EXE_codecrafters-inference-engine");
+    let output = Command::new(binary)
+        .arg("logits")
+        .arg(case_dir.join("model.safetensors"))
+        .arg(case_dir.join("config.json"))
+        .arg(case_dir.join("input.json"))
+        .output()
+        .expect("failed to launch Rust CLI");
+
+    assert!(
+        output.status.success(),
+        "Rust CLI failed for {case_name} logits\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Vec<Vec<f64>> =
+        serde_json::from_slice(&output.stdout).expect("CLI stdout was not a JSON 2D number array");
+    assert!(parsed.iter().flatten().all(|value| value.is_finite()));
+    parsed
+}
+
 fn assert_close(actual: &Vec<Vec<f64>>, expected: &Vec<Vec<f64>>, context: &str) {
     assert_eq!(actual.len(), expected.len(), "{context}: row count differs");
     for (row_index, (actual_row, expected_row)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -217,4 +240,14 @@ fn mlp_expansion_gelu_and_projection_match_reference() {
     let actual = run_mlp(&fixtures, "G-mlp", 0);
     let expected = read_expected(&fixtures, "G-mlp", "expected.json");
     assert_close(&actual, &expected, "G-mlp");
+}
+
+#[test]
+fn logits_apply_final_layer_norm_and_tied_embedding_projection() {
+    let fixtures = fixtures_dir("logits");
+    let actual = run_logits(&fixtures, "H-logits");
+    let expected = read_expected(&fixtures, "H-logits", "expected.json");
+    assert_close(&actual, &expected, "H-logits");
+    assert_eq!(actual.len(), 2);
+    assert!(actual.iter().all(|row| row.len() == 4));
 }

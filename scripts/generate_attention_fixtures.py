@@ -81,6 +81,23 @@ def mlp(input_rows, n_embd, c_fc_weight, c_fc_bias,
     return linear(activated, c_proj_weight, c_proj_bias)
 
 
+def logits(input_rows, wte, ln_f_weight, ln_f_bias):
+    results = []
+    for row in input_rows:
+        mean = sum(row) / len(row)
+        variance = sum((value - mean) ** 2 for value in row) / len(row)
+        normalized = [
+            ((value - mean) / math.sqrt(variance + 1e-5)) * ln_f_weight[index]
+            + ln_f_bias[index]
+            for index, value in enumerate(row)
+        ]
+        results.append([
+            sum(normalized[dim] * token_embedding[dim] for dim in range(len(row)))
+            for token_embedding in wte
+        ])
+    return results
+
+
 def write_safetensors(path, tensors):
     for name, (shape, values) in tensors.items():
         element_count = math.prod(shape)
@@ -384,7 +401,47 @@ def main():
         json.dumps(mlp_expected) + "\n", encoding="utf-8"
     )
 
-    print(f"Generated deterministic attention/MLP fixtures under {root}")
+    logits_case = root / "H-logits"
+    if logits_case.exists():
+        shutil.rmtree(logits_case)
+    logits_case.mkdir()
+    logits_n_embd = 3
+    logits_vocab_size = 4
+    logits_config = {
+        "n_embd": logits_n_embd,
+        "n_head": 1,
+        "n_layer": 1,
+        "n_positions": n_positions,
+        "vocab_size": logits_vocab_size,
+    }
+    (logits_case / "config.json").write_text(
+        json.dumps(logits_config, indent=2) + "\n", encoding="utf-8"
+    )
+    logits_input = [[0.5, -1.0, 2.0], [1.5, 0.25, -0.75]]
+    (logits_case / "input.json").write_text(
+        json.dumps(logits_input) + "\n", encoding="utf-8"
+    )
+    wte = [
+        [0.2, -0.1, 0.5],
+        [-0.3, 0.4, 0.1],
+        [0.7, 0.2, -0.2],
+        [0.0, -0.5, 0.3],
+    ]
+    ln_f_weight = [1.1, 0.8, -0.6]
+    ln_f_bias = [0.05, -0.1, 0.2]
+    logits_tensors = {
+        "wte.weight": ([logits_vocab_size, logits_n_embd],
+                       [value for row in wte for value in row]),
+        "ln_f.weight": ([logits_n_embd], ln_f_weight),
+        "ln_f.bias": ([logits_n_embd], ln_f_bias),
+    }
+    write_safetensors(logits_case / "model.safetensors", logits_tensors)
+    expected_logits = logits(logits_input, wte, ln_f_weight, ln_f_bias)
+    (logits_case / "expected.json").write_text(
+        json.dumps(expected_logits) + "\n", encoding="utf-8"
+    )
+
+    print(f"Generated deterministic attention/MLP/logits fixtures under {root}")
 
 
 if __name__ == "__main__":
