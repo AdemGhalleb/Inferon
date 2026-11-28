@@ -14,6 +14,12 @@ struct Tensor {
     values: Vec<f32>,
 }
 
+#[derive(Default)]
+struct LayerKvCache {
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+}
+
 /// Reads every tensor in a safetensors file, with all of its numbers.
 fn load_tensors(path: &str) -> anyhow::Result<HashMap<String, Tensor>> {
     let file = fs::read(path).map_err(|error| anyhow::anyhow!("failed to read {path}: {error}"))?;
@@ -243,6 +249,28 @@ fn attention(
     c_proj_weight: &Tensor,
     c_proj_bias: &Tensor,
 ) -> anyhow::Result<Vec<Vec<f32>>> {
+    attention_with_cache(
+        input,
+        n_embd,
+        n_head,
+        c_attn_weight,
+        c_attn_bias,
+        c_proj_weight,
+        c_proj_bias,
+        &mut LayerKvCache::default(),
+    )
+}
+
+fn attention_with_cache(
+    input: &[Vec<f32>],
+    n_embd: usize,
+    n_head: usize,
+    c_attn_weight: &Tensor,
+    c_attn_bias: &Tensor,
+    c_proj_weight: &Tensor,
+    c_proj_bias: &Tensor,
+    cache: &mut LayerKvCache,
+) -> anyhow::Result<Vec<Vec<f32>>> {
     if n_head == 0 {
         anyhow::bail!("n_head must be positive");
     }
@@ -251,6 +279,22 @@ fn attention(
     }
 
     let qkv = linear(input, c_attn_weight, c_attn_bias)?;
+    if cache.keys.len() != cache.values.len()
+        || cache
+            .keys
+            .iter()
+            .chain(cache.values.iter())
+            .any(|row| row.len() != n_embd)
+    {
+        anyhow::bail!("key/value cache has inconsistent dimensions");
+    }
+
+    let cached_len = cache.keys.len();
+    for row in &qkv {
+        cache.keys.push(row[n_embd..2 * n_embd].to_vec());
+        cache.values.push(row[2 * n_embd..3 * n_embd].to_vec());
+    }
+
     let head_dim = n_embd / n_head;
     let mut context = vec![vec![0.0_f32; n_embd]; input.len()];
 
@@ -258,12 +302,13 @@ fn attention(
         let head_start = head * head_dim;
         let scale = (head_dim as f32).sqrt();
         for query_pos in 0..input.len() {
-            let mut scores = vec![f32::NEG_INFINITY; input.len()];
-            for key_pos in 0..=query_pos {
+            let last_key_pos = cached_len + query_pos;
+            let mut scores = vec![f32::NEG_INFINITY; last_key_pos + 1];
+            for key_pos in 0..=last_key_pos {
                 let mut score = 0.0_f32;
                 for dim in 0..head_dim {
                     let q = qkv[query_pos][head_start + dim];
-                    let k = qkv[key_pos][n_embd + head_start + dim];
+                    let k = cache.keys[key_pos][head_start + dim];
                     score += q * k;
                 }
                 scores[key_pos] = score / scale;
@@ -272,8 +317,8 @@ fn attention(
             softmax(&mut scores);
             for dim in 0..head_dim {
                 let mut value = 0.0_f32;
-                for key_pos in 0..=query_pos {
-                    let v = qkv[key_pos][2 * n_embd + head_start + dim];
+                for key_pos in 0..=last_key_pos {
+                    let v = cache.values[key_pos][head_start + dim];
                     value += scores[key_pos] * v;
                 }
                 context[query_pos][head_start + dim] = value;
@@ -467,6 +512,7 @@ fn require_mlp_tensors(
     Ok((c_fc_weight, c_fc_bias, c_proj_weight, c_proj_bias))
 }
 
+#[cfg(test)]
 fn transformer_block(
     input: &Tensor,
     tensors: &HashMap<String, Tensor>,
@@ -475,11 +521,35 @@ fn transformer_block(
     n_head: usize,
     n_inner: usize,
 ) -> anyhow::Result<Tensor> {
+    transformer_block_internal(input, tensors, layer, n_embd, n_head, n_inner, None)
+}
+
+fn transformer_block_with_cache(
+    input: &Tensor,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+    n_embd: usize,
+    n_head: usize,
+    n_inner: usize,
+    cache: &mut LayerKvCache,
+) -> anyhow::Result<Tensor> {
+    transformer_block_internal(input, tensors, layer, n_embd, n_head, n_inner, Some(cache))
+}
+
+fn transformer_block_internal(
+    input: &Tensor,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+    n_embd: usize,
+    n_head: usize,
+    n_inner: usize,
+    mut cache: Option<&mut LayerKvCache>,
+) -> anyhow::Result<Tensor> {
     let (c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias) =
         require_attention_tensors(tensors, layer, n_embd)?;
     let ln_1_weight = tensor_1d(tensors, &format!("h.{layer}.ln_1.weight"), n_embd)?;
     let ln_1_bias = tensor_1d(tensors, &format!("h.{layer}.ln_1.bias"), n_embd)?;
-    let mut output = block(
+    let mut output = block_internal(
         input,
         n_embd,
         n_head,
@@ -489,6 +559,7 @@ fn transformer_block(
         c_proj_bias,
         ln_1_weight,
         ln_1_bias,
+        cache.as_deref_mut(),
     )?;
 
     let (c_fc_weight, c_fc_bias, c_mlp_proj_weight, c_mlp_proj_bias) =
@@ -521,6 +592,7 @@ fn transformer_block(
     Ok(output)
 }
 
+#[cfg(test)]
 fn sequence_logits(
     ids: &[usize],
     tensors: &HashMap<String, Tensor>,
@@ -575,6 +647,87 @@ fn sequence_logits(
     let (wte, ln_f_weight, ln_f_bias) = require_logits_tensors(tensors, n_embd, vocab_size)?;
     let all_logits = logits(&rows, n_embd, wte, ln_f_weight, ln_f_bias)?;
     all_logits
+        .into_iter()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("model produced no logits"))
+}
+
+fn sequence_logits_with_cache(
+    ids: &[usize],
+    position_offset: usize,
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+    caches: &mut [LayerKvCache],
+) -> anyhow::Result<Vec<f32>> {
+    if ids.is_empty() {
+        anyhow::bail!("input IDs must not be empty");
+    }
+    let end_position = position_offset
+        .checked_add(ids.len())
+        .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
+    if end_position > n_positions {
+        anyhow::bail!("input has {end_position} positions, exceeding n_positions={n_positions}");
+    }
+    if caches.len() != n_layer {
+        anyhow::bail!(
+            "key/value cache has {} layers, expected {n_layer}",
+            caches.len()
+        );
+    }
+    if caches
+        .iter()
+        .any(|cache| cache.keys.len() != position_offset || cache.values.len() != position_offset)
+    {
+        anyhow::bail!("key/value cache length does not match position offset");
+    }
+    if n_embd == 0 {
+        anyhow::bail!("embedding dimension must be positive");
+    }
+    if n_inner == 0 {
+        anyhow::bail!("n_inner must be positive");
+    }
+
+    let wte = tensor_2d(tensors, "wte.weight", vocab_size, n_embd)?;
+    let wpe = tensor_2d(tensors, "wpe.weight", n_positions, n_embd)?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for (offset, &id) in ids.iter().enumerate() {
+        if id >= vocab_size {
+            anyhow::bail!(
+                "token ID {id} at position {} is outside vocab_size={vocab_size}",
+                position_offset + offset
+            );
+        }
+        let token_start = id * n_embd;
+        let position_start = (position_offset + offset) * n_embd;
+        rows.push(
+            (0..n_embd)
+                .map(|dim| wte.values[token_start + dim] + wpe.values[position_start + dim])
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    for (layer, cache) in caches.iter_mut().enumerate() {
+        let input = Tensor {
+            dtype: "F32".to_string(),
+            shape: vec![rows.len() as u64, n_embd as u64],
+            values: rows.into_iter().flatten().collect(),
+        };
+        let output =
+            transformer_block_with_cache(&input, tensors, layer, n_embd, n_head, n_inner, cache)?;
+        rows = output
+            .values
+            .chunks_exact(n_embd)
+            .map(|row| row.to_vec())
+            .collect();
+    }
+
+    let (wte, ln_f_weight, ln_f_bias) = require_logits_tensors(tensors, n_embd, vocab_size)?;
+    logits(&rows, n_embd, wte, ln_f_weight, ln_f_bias)?
         .into_iter()
         .last()
         .ok_or_else(|| anyhow::anyhow!("model produced no logits"))
@@ -681,19 +834,25 @@ fn decode(
         );
     }
 
-    let mut sequence = ids.to_vec();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut caches: Vec<LayerKvCache> = (0..n_layer).map(|_| LayerKvCache::default()).collect();
+    let mut scores = sequence_logits_with_cache(
+        ids,
+        0,
+        tensors,
+        n_embd,
+        n_head,
+        n_layer,
+        n_positions,
+        n_inner,
+        vocab_size,
+        &mut caches,
+    )?;
     let mut generated = Vec::with_capacity(count);
     for step in 0..count {
-        let scores = sequence_logits(
-            &sequence,
-            tensors,
-            n_embd,
-            n_head,
-            n_layer,
-            n_positions,
-            n_inner,
-            vocab_size,
-        )?;
         let next_id = if let Some((temperature, top_p)) = sampling {
             sample_next_token(&scores, temperature, top_p, random_values[step])?
         } else {
@@ -708,8 +867,21 @@ fn decode(
             }
             best_id
         };
-        sequence.push(next_id);
         generated.push(next_id);
+        if step + 1 < count {
+            scores = sequence_logits_with_cache(
+                std::slice::from_ref(&next_id),
+                ids.len() + step,
+                tensors,
+                n_embd,
+                n_head,
+                n_layer,
+                n_positions,
+                n_inner,
+                vocab_size,
+                &mut caches,
+            )?;
+        }
     }
     Ok(generated)
 }
@@ -729,6 +901,7 @@ fn layer_norm(input: &[f32], weight: &Tensor, bias: &Tensor) -> Vec<f32> {
         })
         .collect()
 }
+#[cfg(test)]
 fn block(
     input: &Tensor,
     n_embd: usize,
@@ -739,6 +912,32 @@ fn block(
     c_proj_bias: &Tensor,
     ln_1_weight: &Tensor,
     ln_1_bias: &Tensor,
+) -> anyhow::Result<Tensor> {
+    block_internal(
+        input,
+        n_embd,
+        n_head,
+        c_attn_weight,
+        c_attn_bias,
+        c_proj_weight,
+        c_proj_bias,
+        ln_1_weight,
+        ln_1_bias,
+        None,
+    )
+}
+
+fn block_internal(
+    input: &Tensor,
+    n_embd: usize,
+    n_head: usize,
+    c_attn_weight: &Tensor,
+    c_attn_bias: &Tensor,
+    c_proj_weight: &Tensor,
+    c_proj_bias: &Tensor,
+    ln_1_weight: &Tensor,
+    ln_1_bias: &Tensor,
+    cache: Option<&mut LayerKvCache>,
 ) -> anyhow::Result<Tensor> {
     // 1. Validate the input tensor.
     if input.shape.len() != 2 {
@@ -809,15 +1008,27 @@ fn block(
         .collect();
 
     // 4. Apply causal multi-head attention to the entire sequence.
-    let attention_output = attention(
-        &normalized_rows,
-        n_embd,
-        n_head,
-        c_attn_weight,
-        c_attn_bias,
-        c_proj_weight,
-        c_proj_bias,
-    )?;
+    let attention_output = match cache {
+        Some(cache) => attention_with_cache(
+            &normalized_rows,
+            n_embd,
+            n_head,
+            c_attn_weight,
+            c_attn_bias,
+            c_proj_weight,
+            c_proj_bias,
+            cache,
+        )?,
+        None => attention(
+            &normalized_rows,
+            n_embd,
+            n_head,
+            c_attn_weight,
+            c_attn_bias,
+            c_proj_weight,
+            c_proj_bias,
+        )?,
+    };
 
     // 5. Validate attention output dimensions.
     if attention_output.len() != n_tokens || attention_output.iter().any(|row| row.len() != n_embd)
@@ -1371,10 +1582,67 @@ mod tests {
     }
 
     #[test]
-    fn greedy_decode_recomputes_logits_after_each_generated_token() {
+    fn greedy_decode_updates_logits_after_each_generated_token() {
         let tensors = generation_tensors(&[0.0, 1.0]);
         let generated = decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
         assert_eq!(generated, vec![1, 1]);
+    }
+
+    #[test]
+    fn cached_logits_match_full_prefix_recomputation() {
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "wte.weight".to_string(),
+            tensor(&[3, 2], &[0.2, -0.1, 0.7, 0.3, -0.4, 0.8]),
+        );
+        tensors.insert("wpe.weight".to_string(), tensor(&[4, 2], &[0.0; 8]));
+        tensors.insert("ln_f.weight".to_string(), tensor(&[2], &[1.0, 1.0]));
+        tensors.insert("ln_f.bias".to_string(), tensor(&[2], &[0.0, 0.0]));
+        tensors.insert("h.0.ln_1.weight".to_string(), tensor(&[2], &[1.0, 1.0]));
+        tensors.insert("h.0.ln_1.bias".to_string(), tensor(&[2], &[0.0, 0.0]));
+        tensors.insert(
+            "h.0.attn.c_attn.weight".to_string(),
+            tensor(
+                &[2, 6],
+                &[
+                    0.2, 0.1, 0.3, -0.2, -0.1, 0.4, -0.3, 0.5, 0.1, 0.2, 0.6, -0.2,
+                ],
+            ),
+        );
+        tensors.insert("h.0.attn.c_attn.bias".to_string(), tensor(&[6], &[0.0; 6]));
+        tensors.insert(
+            "h.0.attn.c_proj.weight".to_string(),
+            tensor(&[2, 2], &[0.5, -0.1, 0.2, 0.4]),
+        );
+        tensors.insert("h.0.attn.c_proj.bias".to_string(), tensor(&[2], &[0.0; 2]));
+        tensors.insert("h.0.ln_2.weight".to_string(), tensor(&[2], &[1.0, 1.0]));
+        tensors.insert("h.0.ln_2.bias".to_string(), tensor(&[2], &[0.0, 0.0]));
+        tensors.insert(
+            "h.0.mlp.c_fc.weight".to_string(),
+            tensor(&[2, 2], &[0.1, 0.3, -0.2, 0.4]),
+        );
+        tensors.insert("h.0.mlp.c_fc.bias".to_string(), tensor(&[2], &[0.0; 2]));
+        tensors.insert(
+            "h.0.mlp.c_proj.weight".to_string(),
+            tensor(&[2, 2], &[0.3, -0.2, 0.1, 0.5]),
+        );
+        tensors.insert("h.0.mlp.c_proj.bias".to_string(), tensor(&[2], &[0.0; 2]));
+
+        let mut caches = vec![LayerKvCache::default()];
+        let cached_prompt =
+            sequence_logits_with_cache(&[0, 1], 0, &tensors, 2, 1, 1, 4, 2, 3, &mut caches)
+                .unwrap();
+        let full_prompt = sequence_logits(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_prompt, &full_prompt, 1e-5);
+        assert_eq!(caches[0].keys.len(), 2);
+        assert_eq!(caches[0].values.len(), 2);
+
+        let cached_next =
+            sequence_logits_with_cache(&[2], 2, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
+        let full_next = sequence_logits(&[0, 1, 2], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_next, &full_next, 1e-5);
+        assert_eq!(caches[0].keys.len(), 3);
+        assert_eq!(caches[0].values.len(), 3);
     }
 
     #[test]
