@@ -65,6 +65,20 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 That stage's instructions list the `config.json`, `ids.json`, and `tokens.json`
 to run it with.
 
+On Windows PowerShell, run the complete generation pipeline with:
+
+```powershell
+cargo run --release -- generate `
+  "C:\Users\adgha\gpt inferon\model.safetensors" `
+  "C:\Users\adgha\gpt inferon\config.json" `
+  "C:\Users\adgha\gpt inferon\ids.json" `
+  "C:\Users\adgha\gpt inferon\tokens.json"
+```
+
+The paths are passed as separate arguments, so quoting preserves the checkpoint
+directory's space. `tokens.json` supplies the generation length through its
+`count` field.
+
 # Local synthetic test harness
 
 The synthetic harness validates the real Rust executable without private model
@@ -166,7 +180,10 @@ one value per line:
 .\target\debug\codecrafters-inference-engine.exe generate model.safetensors config.json ids.json tokens.json
 ```
 
-For example, the sampling options can be `{"count":2,"temperature":0.8,"top_p":0.9}`.
+For example, the sampling options can be
+`{"count":2,"temperature":0.8,"top_p":0.9,"repetition_penalty":1.2}`.
+`repetition_penalty` defaults to `1` and must be at least `1`. It applies to
+all prompt and generated token IDs in greedy and sampled decoding.
 The command prints only the newly generated IDs as a JSON array. Greedy decoding
 chooses the lower token ID when logits tie.
 

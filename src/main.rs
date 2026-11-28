@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
 use std::env;
 use std::fs;
@@ -35,7 +35,7 @@ fn load_tensors(path: &str) -> anyhow::Result<HashMap<String, Tensor>> {
     }
     let header: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&file[8..header_end])
-            .map_err(|error| anyhow::anyhow!("invalid safetensors header: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("invalid safetensors header in {path}: {error}"))?;
     let data = &file[header_end..];
 
     let mut tensors = HashMap::new();
@@ -78,15 +78,15 @@ fn load_tensors(path: &str) -> anyhow::Result<HashMap<String, Tensor>> {
         }
         let values: Vec<f32> = byte_values
             .chunks_exact(4)
-            .map(|chunk| {
+            .map(|chunk| -> anyhow::Result<f32> {
                 let bits = u32::from_le_bytes(chunk.try_into().unwrap());
-                match dtype.as_str() {
+                Ok(match dtype.as_str() {
                     "F32" => f32::from_bits(bits),
                     "I32" => bits as i32 as f32,
-                    _ => panic!("unsupported dtype {dtype}"),
-                }
+                    _ => anyhow::bail!("tensor {name} in {path} has unsupported dtype {dtype}"),
+                })
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let element_count: u64 = shape.iter().product();
         if values.len() != element_count as usize {
             anyhow::bail!(
@@ -421,12 +421,14 @@ fn read_config(path: &str) -> anyhow::Result<(usize, usize, usize, usize)> {
         &fs::read(path)
             .map_err(|error| anyhow::anyhow!("failed to read config {path}: {error}"))?,
     )
-    .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
+    .map_err(|error| anyhow::anyhow!("invalid config JSON in {path}: {error}"))?;
     let field = |name: &str| {
         config[name]
             .as_u64()
             .map(|value| value as usize)
-            .ok_or_else(|| anyhow::anyhow!("config field {name} must be a nonnegative integer"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("config {path} field {name} must be a nonnegative integer")
+            })
     };
     Ok((
         field("n_embd")?,
@@ -459,12 +461,13 @@ fn read_n_inner(config_path: &str, n_embd: usize) -> anyhow::Result<usize> {
         &fs::read(config_path)
             .map_err(|error| anyhow::anyhow!("failed to read config {config_path}: {error}"))?,
     )
-    .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
+    .map_err(|error| anyhow::anyhow!("invalid config JSON in {config_path}: {error}"))?;
     match config.get("n_inner") {
-        Some(value) if !value.is_null() => value
-            .as_u64()
-            .map(|inner| inner as usize)
-            .ok_or_else(|| anyhow::anyhow!("config field n_inner must be a nonnegative integer")),
+        Some(value) if !value.is_null() => {
+            value.as_u64().map(|inner| inner as usize).ok_or_else(|| {
+                anyhow::anyhow!("config {config_path} field n_inner must be a nonnegative integer")
+            })
+        }
         _ => n_embd
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("n_inner overflow")),
@@ -476,13 +479,15 @@ fn read_vocab_size(config_path: &str) -> anyhow::Result<usize> {
         &fs::read(config_path)
             .map_err(|error| anyhow::anyhow!("failed to read config {config_path}: {error}"))?,
     )
-    .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
+    .map_err(|error| anyhow::anyhow!("invalid config JSON in {config_path}: {error}"))?;
     let vocab_size = config["vocab_size"]
         .as_u64()
         .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| anyhow::anyhow!("config field vocab_size must be a nonnegative integer"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("config {config_path} field vocab_size must be a nonnegative integer")
+        })?;
     if vocab_size == 0 {
-        anyhow::bail!("config field vocab_size must be positive");
+        anyhow::bail!("config {config_path} field vocab_size must be positive");
     }
     Ok(vocab_size)
 }
@@ -739,6 +744,38 @@ fn sample_next_token(
     top_p: f64,
     random_value: f64,
 ) -> anyhow::Result<usize> {
+    sample_next_token_with_repetition_penalty(scores, temperature, top_p, 1.0, &[], random_value)
+}
+
+fn apply_repetition_penalty(scores: &mut [f32], repetition_penalty: f64, previous_ids: &[usize]) {
+    if repetition_penalty == 1.0 {
+        return;
+    }
+
+    let mut penalized = HashSet::new();
+    for &token_id in previous_ids {
+        if !penalized.insert(token_id) {
+            continue;
+        }
+        let Some(score) = scores.get_mut(token_id) else {
+            continue;
+        };
+        if *score > 0.0 {
+            *score /= repetition_penalty as f32;
+        } else if *score < 0.0 {
+            *score *= repetition_penalty as f32;
+        }
+    }
+}
+
+fn sample_next_token_with_repetition_penalty(
+    scores: &[f32],
+    temperature: f64,
+    top_p: f64,
+    repetition_penalty: f64,
+    previous_ids: &[usize],
+    random_value: f64,
+) -> anyhow::Result<usize> {
     if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
         anyhow::bail!("model produced empty or non-finite logits");
     }
@@ -748,12 +785,21 @@ fn sample_next_token(
     if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
         anyhow::bail!("top_p must be in the range (0, 1]");
     }
+    if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
+        anyhow::bail!("repetition_penalty must be a finite number greater than or equal to 1");
+    }
     if !random_value.is_finite() || !(0.0..=1.0).contains(&random_value) {
         anyhow::bail!("sampling input must be a number between 0 and 1");
     }
 
-    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let mut probabilities: Vec<f64> = scores
+    let mut penalized_scores = scores.to_vec();
+    apply_repetition_penalty(&mut penalized_scores, repetition_penalty, previous_ids);
+
+    let maximum = penalized_scores
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut probabilities: Vec<f64> = penalized_scores
         .iter()
         .map(|&score| ((score as f64 - maximum) / temperature).exp())
         .collect();
@@ -815,6 +861,39 @@ fn decode(
     sampling: Option<(f64, f64)>,
     random_values: &[f64],
 ) -> anyhow::Result<Vec<usize>> {
+    decode_with_repetition_penalty(
+        ids,
+        count,
+        tensors,
+        n_embd,
+        n_head,
+        n_layer,
+        n_positions,
+        n_inner,
+        vocab_size,
+        sampling,
+        1.0,
+        random_values,
+    )
+}
+
+fn decode_with_repetition_penalty(
+    ids: &[usize],
+    count: usize,
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+    sampling: Option<(f64, f64)>,
+    repetition_penalty: f64,
+    random_values: &[f64],
+) -> anyhow::Result<Vec<usize>> {
+    if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
+        anyhow::bail!("repetition_penalty must be a finite number greater than or equal to 1");
+    }
     let total_length = ids
         .len()
         .checked_add(count)
@@ -854,14 +933,27 @@ fn decode(
     let mut generated = Vec::with_capacity(count);
     for step in 0..count {
         let next_id = if let Some((temperature, top_p)) = sampling {
-            sample_next_token(&scores, temperature, top_p, random_values[step])?
+            let mut previous_ids = ids.to_vec();
+            previous_ids.extend_from_slice(&generated);
+            sample_next_token_with_repetition_penalty(
+                &scores,
+                temperature,
+                top_p,
+                repetition_penalty,
+                &previous_ids,
+                random_values[step],
+            )?
         } else {
             if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
                 anyhow::bail!("model produced empty or non-finite logits");
             }
+            let mut penalized_scores = scores.clone();
+            let mut previous_ids = ids.to_vec();
+            previous_ids.extend_from_slice(&generated);
+            apply_repetition_penalty(&mut penalized_scores, repetition_penalty, &previous_ids);
             let mut best_id = 0;
-            for token_id in 1..scores.len() {
-                if scores[token_id] > scores[best_id] {
+            for token_id in 1..penalized_scores.len() {
+                if penalized_scores[token_id] > penalized_scores[best_id] {
                     best_id = token_id;
                 }
             }
@@ -1424,7 +1516,7 @@ fn main() {
             .map_err(|error| anyhow::anyhow!("failed to read IDs file {ids_path}: {error}"))
             .and_then(|bytes| {
                 serde_json::from_slice(&bytes)
-                    .map_err(|error| anyhow::anyhow!("invalid IDs JSON: {error}"))
+                    .map_err(|error| anyhow::anyhow!("invalid IDs JSON in {ids_path}: {error}"))
             }) {
             Ok(ids) => ids,
             Err(error) => {
@@ -1432,11 +1524,13 @@ fn main() {
                 process::exit(1);
             }
         };
-        let (count, temperature, top_p) = match fs::read(tokens_path)
+        let (count, temperature, top_p, repetition_penalty) = match fs::read(tokens_path)
             .map_err(|error| anyhow::anyhow!("failed to read tokens file {tokens_path}: {error}"))
             .and_then(|bytes| {
-                let tokens: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| anyhow::anyhow!("invalid tokens JSON: {error}"))?;
+                let tokens: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|error| {
+                        anyhow::anyhow!("invalid tokens JSON in {tokens_path}: {error}")
+                    })?;
                 let count = tokens["count"]
                     .as_u64()
                     .and_then(|value| usize::try_from(value).ok())
@@ -1464,6 +1558,15 @@ fn main() {
                 } else {
                     1.0
                 };
+                let repetition_penalty = tokens
+                    .get("repetition_penalty")
+                    .map(|value| {
+                        value.as_f64().ok_or_else(|| {
+                            anyhow::anyhow!("tokens field repetition_penalty must be a number")
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(1.0);
                 if let Some(temperature) = temperature {
                     if !temperature.is_finite() || temperature <= 0.0 {
                         anyhow::bail!("temperature must be finite and greater than zero");
@@ -1472,7 +1575,12 @@ fn main() {
                         anyhow::bail!("top_p must be in the range (0, 1]");
                     }
                 }
-                Ok((count, temperature, top_p))
+                if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
+                    anyhow::bail!(
+                        "repetition_penalty must be a finite number greater than or equal to 1"
+                    );
+                }
+                Ok((count, temperature, top_p, repetition_penalty))
             }) {
             Ok(options) => options,
             Err(error) => {
@@ -1516,7 +1624,7 @@ fn main() {
         } else {
             Vec::new()
         };
-        let result = match decode(
+        let result = match decode_with_repetition_penalty(
             &ids,
             count,
             &tensors,
@@ -1527,6 +1635,7 @@ fn main() {
             n_inner,
             vocab_size,
             temperature.map(|value| (value, top_p)),
+            repetition_penalty,
             &random_values,
         ) {
             Ok(result) => result,
@@ -1656,6 +1765,22 @@ mod tests {
     fn sampling_uses_random_value_and_top_p_filtering() {
         assert_eq!(sample_next_token(&[0.0, 0.0], 1.0, 1.0, 0.6).unwrap(), 1);
         assert_eq!(sample_next_token(&[0.0, 0.0], 1.0, 0.5, 0.9).unwrap(), 0);
+    }
+
+    #[test]
+    fn repetition_penalty_applies_to_positive_and_negative_logits() {
+        let mut scores = [2.0, -2.0, 1.0];
+        apply_repetition_penalty(&mut scores, 2.0, &[0, 0, 1]);
+        assert_eq!(scores, [1.0, -4.0, 1.0]);
+    }
+
+    #[test]
+    fn repetition_penalty_changes_sampling_choice() {
+        assert_eq!(
+            sample_next_token_with_repetition_penalty(&[2.0, 1.0], 1.0, 1.0, 2.0, &[0], 0.9,)
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -2013,5 +2138,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn unsupported_checkpoint_dtype_returns_tensor_and_file_error() {
+        let path = std::env::temp_dir().join(format!(
+            "inferon-unsupported-dtype-{}.safetensors",
+            process::id()
+        ));
+        let header = serde_json::json!({
+            "weight": {
+                "dtype": "BF16",
+                "shape": [1],
+                "data_offsets": [0, 4]
+            }
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        fs::write(&path, bytes).unwrap();
+
+        let result = load_tensors(&path.to_string_lossy());
+        fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("weight"));
+        assert!(error.contains("unsupported dtype BF16"));
+        assert!(error.contains(&path.to_string_lossy().to_string()));
     }
 }
