@@ -415,11 +415,11 @@ fn read_n_inner(config_path: &str, n_embd: usize) -> anyhow::Result<usize> {
     )
     .map_err(|error| anyhow::anyhow!("invalid config JSON: {error}"))?;
     match config.get("n_inner") {
-        Some(value) => value
+        Some(value) if !value.is_null() => value
             .as_u64()
             .map(|inner| inner as usize)
             .ok_or_else(|| anyhow::anyhow!("config field n_inner must be a nonnegative integer")),
-        None => n_embd
+        _ => n_embd
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("n_inner overflow")),
     }
@@ -465,6 +465,172 @@ fn require_mlp_tensors(
     let c_proj_bias = tensor_1d(tensors, &format!("{prefix}c_proj.bias"), n_embd)?;
     Ok((c_fc_weight, c_fc_bias, c_proj_weight, c_proj_bias))
 }
+
+fn transformer_block(
+    input: &Tensor,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+    n_embd: usize,
+    n_head: usize,
+    n_inner: usize,
+) -> anyhow::Result<Tensor> {
+    let (c_attn_weight, c_attn_bias, c_proj_weight, c_proj_bias) =
+        require_attention_tensors(tensors, layer, n_embd)?;
+    let ln_1_weight = tensor_1d(tensors, &format!("h.{layer}.ln_1.weight"), n_embd)?;
+    let ln_1_bias = tensor_1d(tensors, &format!("h.{layer}.ln_1.bias"), n_embd)?;
+    let mut output = block(
+        input,
+        n_embd,
+        n_head,
+        c_attn_weight,
+        c_attn_bias,
+        c_proj_weight,
+        c_proj_bias,
+        ln_1_weight,
+        ln_1_bias,
+    )?;
+
+    let (c_fc_weight, c_fc_bias, c_mlp_proj_weight, c_mlp_proj_bias) =
+        require_mlp_tensors(tensors, layer, n_embd, n_inner)?;
+    let ln_2_weight = tensor_1d(tensors, &format!("h.{layer}.ln_2.weight"), n_embd)?;
+    let ln_2_bias = tensor_1d(tensors, &format!("h.{layer}.ln_2.bias"), n_embd)?;
+    let normalized: Vec<Vec<f32>> = output
+        .values
+        .chunks_exact(n_embd)
+        .map(|row| layer_norm(row, ln_2_weight, ln_2_bias))
+        .collect();
+    let mlp_output = mlp(
+        &normalized,
+        n_embd,
+        c_fc_weight,
+        c_fc_bias,
+        c_mlp_proj_weight,
+        c_mlp_proj_bias,
+    )?;
+    if mlp_output.len() != normalized.len() || mlp_output.iter().any(|row| row.len() != n_embd) {
+        anyhow::bail!("MLP output shape does not match block input shape");
+    }
+    for (value, residual) in output
+        .values
+        .iter_mut()
+        .zip(mlp_output.into_iter().flatten())
+    {
+        *value += residual;
+    }
+    Ok(output)
+}
+
+fn sequence_logits(
+    ids: &[usize],
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+) -> anyhow::Result<Vec<f32>> {
+    if ids.is_empty() {
+        anyhow::bail!("input IDs must not be empty");
+    }
+    if ids.len() > n_positions {
+        anyhow::bail!(
+            "input has {} positions, exceeding n_positions={n_positions}",
+            ids.len()
+        );
+    }
+    if n_embd == 0 {
+        anyhow::bail!("embedding dimension must be positive");
+    }
+    if n_inner == 0 {
+        anyhow::bail!("n_inner must be positive");
+    }
+
+    let wte = tensor_2d(tensors, "wte.weight", vocab_size, n_embd)?;
+    let wpe = tensor_2d(tensors, "wpe.weight", n_positions, n_embd)?;
+    for (position, &id) in ids.iter().enumerate() {
+        if id >= vocab_size {
+            anyhow::bail!(
+                "token ID {id} at position {position} is outside vocab_size={vocab_size}"
+            );
+        }
+    }
+
+    let mut rows = embed(ids, wte, wpe);
+    for layer in 0..n_layer {
+        let input = Tensor {
+            dtype: "F32".to_string(),
+            shape: vec![rows.len() as u64, n_embd as u64],
+            values: rows.into_iter().flatten().collect(),
+        };
+        let output = transformer_block(&input, tensors, layer, n_embd, n_head, n_inner)?;
+        rows = output
+            .values
+            .chunks_exact(n_embd)
+            .map(|row| row.to_vec())
+            .collect();
+    }
+
+    let (wte, ln_f_weight, ln_f_bias) = require_logits_tensors(tensors, n_embd, vocab_size)?;
+    let all_logits = logits(&rows, n_embd, wte, ln_f_weight, ln_f_bias)?;
+    all_logits
+        .into_iter()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("model produced no logits"))
+}
+
+fn greedy_decode(
+    ids: &[usize],
+    count: usize,
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+) -> anyhow::Result<Vec<usize>> {
+    let total_length = ids
+        .len()
+        .checked_add(count)
+        .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
+    if total_length > n_positions {
+        anyhow::bail!(
+            "prompt and generated tokens need {total_length} positions, exceeding n_positions={n_positions}"
+        );
+    }
+    if count > 0 && ids.is_empty() {
+        anyhow::bail!("input IDs must not be empty when generating tokens");
+    }
+
+    let mut sequence = ids.to_vec();
+    let mut generated = Vec::with_capacity(count);
+    for _ in 0..count {
+        let scores = sequence_logits(
+            &sequence,
+            tensors,
+            n_embd,
+            n_head,
+            n_layer,
+            n_positions,
+            n_inner,
+            vocab_size,
+        )?;
+        if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
+            anyhow::bail!("model produced empty or non-finite logits");
+        }
+        let mut best_id = 0;
+        for token_id in 1..scores.len() {
+            if scores[token_id] > scores[best_id] {
+                best_id = token_id;
+            }
+        }
+        sequence.push(best_id);
+        generated.push(best_id);
+    }
+    Ok(generated)
+}
+
 fn layer_norm(input: &[f32], weight: &Tensor, bias: &Tensor) -> Vec<f32> {
     let epsilon = 1e-5;
     let mean: f32 = input.iter().sum::<f32>() / input.len() as f32;
@@ -922,6 +1088,99 @@ fn main() {
             }
         };
         println!("{}", serde_json::to_string(&result).unwrap());
+    } else if command == "generate" {
+        let Some(model_path) = args.get(2) else {
+            eprintln!("Missing model file");
+            process::exit(1);
+        };
+        let Some(config_path) = args.get(3) else {
+            eprintln!("Missing config file");
+            process::exit(1);
+        };
+        let Some(ids_path) = args.get(4) else {
+            eprintln!("Missing IDs file");
+            process::exit(1);
+        };
+        let Some(tokens_path) = args.get(5) else {
+            eprintln!("Missing tokens file");
+            process::exit(1);
+        };
+        let (n_embd, n_head, n_layer, n_positions) = match read_config(config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let vocab_size = match read_vocab_size(config_path) {
+            Ok(vocab_size) => vocab_size,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let n_inner = match read_n_inner(config_path, n_embd) {
+            Ok(n_inner) => n_inner,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let ids: Vec<usize> = match fs::read(ids_path)
+            .map_err(|error| anyhow::anyhow!("failed to read IDs file {ids_path}: {error}"))
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| anyhow::anyhow!("invalid IDs JSON: {error}"))
+            }) {
+            Ok(ids) => ids,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let count = match fs::read(tokens_path)
+            .map_err(|error| anyhow::anyhow!("failed to read tokens file {tokens_path}: {error}"))
+            .and_then(|bytes| {
+                let tokens: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| anyhow::anyhow!("invalid tokens JSON: {error}"))?;
+                tokens["count"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("tokens field count must be a nonnegative integer")
+                    })
+            }) {
+            Ok(count) => count,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let tensors = match load_tensors(model_path) {
+            Ok(tensors) => tensors,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let result = match greedy_decode(
+            &ids,
+            count,
+            &tensors,
+            n_embd,
+            n_head,
+            n_layer,
+            n_positions,
+            n_inner,
+            vocab_size,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        println!("{}", serde_json::to_string(&result).unwrap());
     } else {
         eprintln!("Unknown command {command}");
         process::exit(1);
@@ -938,6 +1197,47 @@ mod tests {
             shape: shape.to_vec(),
             values: values.to_vec(),
         }
+    }
+
+    fn generation_tensors(token_embeddings: &[f32]) -> HashMap<String, Tensor> {
+        let mut tensors = HashMap::new();
+        tensors.insert("wte.weight".to_string(), tensor(&[2, 1], token_embeddings));
+        tensors.insert("wpe.weight".to_string(), tensor(&[3, 1], &[0.0; 3]));
+        tensors.insert("ln_f.weight".to_string(), tensor(&[1], &[0.0]));
+        tensors.insert("ln_f.bias".to_string(), tensor(&[1], &[1.0]));
+        tensors.insert("h.0.ln_1.weight".to_string(), tensor(&[1], &[1.0]));
+        tensors.insert("h.0.ln_1.bias".to_string(), tensor(&[1], &[0.0]));
+        tensors.insert(
+            "h.0.attn.c_attn.weight".to_string(),
+            tensor(&[1, 3], &[0.0; 3]),
+        );
+        tensors.insert("h.0.attn.c_attn.bias".to_string(), tensor(&[3], &[0.0; 3]));
+        tensors.insert(
+            "h.0.attn.c_proj.weight".to_string(),
+            tensor(&[1, 1], &[0.0]),
+        );
+        tensors.insert("h.0.attn.c_proj.bias".to_string(), tensor(&[1], &[0.0]));
+        tensors.insert("h.0.ln_2.weight".to_string(), tensor(&[1], &[1.0]));
+        tensors.insert("h.0.ln_2.bias".to_string(), tensor(&[1], &[0.0]));
+        tensors.insert("h.0.mlp.c_fc.weight".to_string(), tensor(&[1, 1], &[0.0]));
+        tensors.insert("h.0.mlp.c_fc.bias".to_string(), tensor(&[1], &[1.0]));
+        tensors.insert("h.0.mlp.c_proj.weight".to_string(), tensor(&[1, 1], &[1.0]));
+        tensors.insert("h.0.mlp.c_proj.bias".to_string(), tensor(&[1], &[0.0]));
+        tensors
+    }
+
+    #[test]
+    fn greedy_decode_recomputes_logits_after_each_generated_token() {
+        let tensors = generation_tensors(&[0.0, 1.0]);
+        let generated = greedy_decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+        assert_eq!(generated, vec![1, 1]);
+    }
+
+    #[test]
+    fn greedy_decode_chooses_lower_token_id_when_scores_tie() {
+        let tensors = generation_tensors(&[1.0, 1.0]);
+        let generated = greedy_decode(&[1], 1, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+        assert_eq!(generated, vec![0]);
     }
 
     #[test]

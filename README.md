@@ -108,9 +108,10 @@ python scripts/generate_attention_fixtures.py --out tests\fixtures\attention
 ```
 
 The generated cases cover the official 1-D example, nontrivial 2-D projections,
-causal masking, large-logit softmax stability, both biases, and layer 0 versus
-layer 1. The generator writes `config.json`, `input.json`, `model.safetensors`,
-and independent `expected*.json` files.
+causal masking, large-logit softmax stability, both biases, layer 0 versus
+layer 1, MLP expansion/GELU/projection, and final logits. The generator writes
+`config.json`, `input.json`, `model.safetensors`, and independent `expected*.json`
+files.
 
 ## Fixture format
 
@@ -139,6 +140,30 @@ The attention CLI syntax is:
 ```powershell
 .\target\debug\codecrafters-inference-engine.exe attn model.safetensors config.json 0 input.json
 ```
+
+The MLP CLI takes the same inputs and selected layer:
+
+```powershell
+.\target\debug\codecrafters-inference-engine.exe mlp model.safetensors config.json 0 input.json
+```
+
+The logits CLI accepts the final hidden-state rows and returns one vocabulary
+logit row per input position. It applies `ln_f` and projects through the
+transposed, tied `wte.weight` matrix:
+
+```powershell
+.\target\debug\codecrafters-inference-engine.exe logits model.safetensors config.json hidden.json
+```
+
+The `generate` CLI greedily decodes a requested number of token IDs. Its
+`tokens.json` input contains a `count` field:
+
+```powershell
+.\target\debug\codecrafters-inference-engine.exe generate model.safetensors config.json ids.json tokens.json
+```
+
+It prints only the newly generated IDs as a JSON array, choosing the lower token
+ID when logits tie.
 
 The output must be a JSON array of rows; malformed output, NaN, infinity, wrong
 row counts, wrong embedding dimensions, and values outside the tolerance fail the
