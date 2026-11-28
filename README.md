@@ -155,15 +155,20 @@ transposed, tied `wte.weight` matrix:
 .\target\debug\codecrafters-inference-engine.exe logits model.safetensors config.json hidden.json
 ```
 
-The `generate` CLI greedily decodes a requested number of token IDs. Its
-`tokens.json` input contains a `count` field:
+The `generate` CLI decodes a requested number of token IDs. Its `tokens.json`
+input contains a `count` field. Without `temperature`, decoding is greedy and
+does not read from stdin. With `temperature` (and optional `top_p`, defaulting
+to `1`), it samples from the temperature-scaled probabilities after nucleus
+filtering. Sampling reads one value in `[0, 1]` per generated token from stdin,
+one value per line:
 
 ```powershell
 .\target\debug\codecrafters-inference-engine.exe generate model.safetensors config.json ids.json tokens.json
 ```
 
-It prints only the newly generated IDs as a JSON array, choosing the lower token
-ID when logits tie.
+For example, the sampling options can be `{"count":2,"temperature":0.8,"top_p":0.9}`.
+The command prints only the newly generated IDs as a JSON array. Greedy decoding
+chooses the lower token ID when logits tie.
 
 The output must be a JSON array of rows; malformed output, NaN, infinity, wrong
 row counts, wrong embedding dimensions, and values outside the tolerance fail the

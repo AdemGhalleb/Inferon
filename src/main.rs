@@ -2,6 +2,7 @@ use std::collections::HashMap;
 #[allow(unused_imports)]
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::process;
 use std::vec;
 
@@ -579,7 +580,76 @@ fn sequence_logits(
         .ok_or_else(|| anyhow::anyhow!("model produced no logits"))
 }
 
-fn greedy_decode(
+fn sample_next_token(
+    scores: &[f32],
+    temperature: f64,
+    top_p: f64,
+    random_value: f64,
+) -> anyhow::Result<usize> {
+    if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
+        anyhow::bail!("model produced empty or non-finite logits");
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        anyhow::bail!("temperature must be finite and greater than zero");
+    }
+    if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
+        anyhow::bail!("top_p must be in the range (0, 1]");
+    }
+    if !random_value.is_finite() || !(0.0..=1.0).contains(&random_value) {
+        anyhow::bail!("sampling input must be a number between 0 and 1");
+    }
+
+    let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut probabilities: Vec<f64> = scores
+        .iter()
+        .map(|&score| ((score as f64 - maximum) / temperature).exp())
+        .collect();
+    let denominator: f64 = probabilities.iter().sum();
+    if !denominator.is_finite() || denominator <= 0.0 {
+        anyhow::bail!("could not normalize model logits");
+    }
+    for probability in &mut probabilities {
+        *probability /= denominator;
+    }
+
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&left, &right| {
+        probabilities[right]
+            .total_cmp(&probabilities[left])
+            .then_with(|| left.cmp(&right))
+    });
+
+    let mut kept = Vec::new();
+    let mut cumulative_probability = 0.0;
+    for token_id in order {
+        kept.push((token_id, probabilities[token_id]));
+        cumulative_probability += probabilities[token_id];
+        if cumulative_probability >= top_p {
+            break;
+        }
+    }
+
+    let kept_total: f64 = kept.iter().map(|(_, probability)| probability).sum();
+    if !kept_total.is_finite() || kept_total <= 0.0 {
+        anyhow::bail!("top_p filtering removed all probability mass");
+    }
+    let last_token = kept
+        .last()
+        .map(|(token_id, _)| *token_id)
+        .ok_or_else(|| anyhow::anyhow!("top_p filtering removed all tokens"))?;
+    let mut cumulative_probability = 0.0;
+    for (token_id, probability) in kept {
+        cumulative_probability += probability / kept_total;
+        if cumulative_probability > random_value {
+            return Ok(token_id);
+        }
+    }
+
+    // The final bucket handles a random value of exactly 1 and rounding at the boundary.
+    Ok(last_token)
+}
+
+fn decode(
     ids: &[usize],
     count: usize,
     tensors: &HashMap<String, Tensor>,
@@ -589,6 +659,8 @@ fn greedy_decode(
     n_positions: usize,
     n_inner: usize,
     vocab_size: usize,
+    sampling: Option<(f64, f64)>,
+    random_values: &[f64],
 ) -> anyhow::Result<Vec<usize>> {
     let total_length = ids
         .len()
@@ -602,10 +674,16 @@ fn greedy_decode(
     if count > 0 && ids.is_empty() {
         anyhow::bail!("input IDs must not be empty when generating tokens");
     }
+    if sampling.is_some() && random_values.len() < count {
+        anyhow::bail!(
+            "sampling requires {count} random values, received {}",
+            random_values.len()
+        );
+    }
 
     let mut sequence = ids.to_vec();
     let mut generated = Vec::with_capacity(count);
-    for _ in 0..count {
+    for step in 0..count {
         let scores = sequence_logits(
             &sequence,
             tensors,
@@ -616,17 +694,22 @@ fn greedy_decode(
             n_inner,
             vocab_size,
         )?;
-        if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
-            anyhow::bail!("model produced empty or non-finite logits");
-        }
-        let mut best_id = 0;
-        for token_id in 1..scores.len() {
-            if scores[token_id] > scores[best_id] {
-                best_id = token_id;
+        let next_id = if let Some((temperature, top_p)) = sampling {
+            sample_next_token(&scores, temperature, top_p, random_values[step])?
+        } else {
+            if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
+                anyhow::bail!("model produced empty or non-finite logits");
             }
-        }
-        sequence.push(best_id);
-        generated.push(best_id);
+            let mut best_id = 0;
+            for token_id in 1..scores.len() {
+                if scores[token_id] > scores[best_id] {
+                    best_id = token_id;
+                }
+            }
+            best_id
+        };
+        sequence.push(next_id);
+        generated.push(next_id);
     }
     Ok(generated)
 }
@@ -1138,19 +1221,49 @@ fn main() {
                 process::exit(1);
             }
         };
-        let count = match fs::read(tokens_path)
+        let (count, temperature, top_p) = match fs::read(tokens_path)
             .map_err(|error| anyhow::anyhow!("failed to read tokens file {tokens_path}: {error}"))
             .and_then(|bytes| {
                 let tokens: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|error| anyhow::anyhow!("invalid tokens JSON: {error}"))?;
-                tokens["count"]
+                let count = tokens["count"]
                     .as_u64()
                     .and_then(|value| usize::try_from(value).ok())
                     .ok_or_else(|| {
                         anyhow::anyhow!("tokens field count must be a nonnegative integer")
+                    })?;
+                let temperature = tokens
+                    .get("temperature")
+                    .map(|value| {
+                        value.as_f64().ok_or_else(|| {
+                            anyhow::anyhow!("tokens field temperature must be a number")
+                        })
                     })
+                    .transpose()?;
+                let top_p = if temperature.is_some() {
+                    tokens
+                        .get("top_p")
+                        .map(|value| {
+                            value.as_f64().ok_or_else(|| {
+                                anyhow::anyhow!("tokens field top_p must be a number")
+                            })
+                        })
+                        .transpose()?
+                        .unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                if let Some(temperature) = temperature {
+                    if !temperature.is_finite() || temperature <= 0.0 {
+                        anyhow::bail!("temperature must be finite and greater than zero");
+                    }
+                    if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
+                        anyhow::bail!("top_p must be in the range (0, 1]");
+                    }
+                }
+                Ok((count, temperature, top_p))
             }) {
-            Ok(count) => count,
+            Ok(options) => options,
             Err(error) => {
                 eprintln!("{error}");
                 process::exit(1);
@@ -1163,7 +1276,36 @@ fn main() {
                 process::exit(1);
             }
         };
-        let result = match greedy_decode(
+        let mut stdin = String::new();
+        let random_values = if temperature.is_some() && count > 0 {
+            if let Err(error) = io::stdin().read_to_string(&mut stdin) {
+                eprintln!("failed to read sampling input: {error}");
+                process::exit(1);
+            }
+            match stdin
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty())
+                .map(|(line_number, line)| {
+                    line.trim().parse::<f64>().map_err(|error| {
+                        anyhow::anyhow!(
+                            "invalid sampling value on line {}: {error}",
+                            line_number + 1
+                        )
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+            {
+                Ok(values) => values,
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let result = match decode(
             &ids,
             count,
             &tensors,
@@ -1173,6 +1315,8 @@ fn main() {
             n_positions,
             n_inner,
             vocab_size,
+            temperature.map(|value| (value, top_p)),
+            &random_values,
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -1229,15 +1373,56 @@ mod tests {
     #[test]
     fn greedy_decode_recomputes_logits_after_each_generated_token() {
         let tensors = generation_tensors(&[0.0, 1.0]);
-        let generated = greedy_decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+        let generated = decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
         assert_eq!(generated, vec![1, 1]);
     }
 
     #[test]
     fn greedy_decode_chooses_lower_token_id_when_scores_tie() {
         let tensors = generation_tensors(&[1.0, 1.0]);
-        let generated = greedy_decode(&[1], 1, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+        let generated = decode(&[1], 1, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
         assert_eq!(generated, vec![0]);
+    }
+
+    #[test]
+    fn sampling_uses_random_value_and_top_p_filtering() {
+        assert_eq!(sample_next_token(&[0.0, 0.0], 1.0, 1.0, 0.6).unwrap(), 1);
+        assert_eq!(sample_next_token(&[0.0, 0.0], 1.0, 0.5, 0.9).unwrap(), 0);
+    }
+
+    #[test]
+    fn sampling_is_stable_for_large_negative_logits() {
+        assert_eq!(
+            sample_next_token(&[-1000.0, -1001.0], 1.0, 1.0, 0.5).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn sampling_rejects_invalid_options_and_random_values() {
+        assert!(sample_next_token(&[0.0], 0.0, 1.0, 0.5).is_err());
+        assert!(sample_next_token(&[0.0], 1.0, 0.0, 0.5).is_err());
+        assert!(sample_next_token(&[0.0], 1.0, 1.0, 1.1).is_err());
+    }
+
+    #[test]
+    fn sampled_decode_consumes_one_random_value_per_token() {
+        let tensors = generation_tensors(&[1.0, 1.0]);
+        let generated = decode(
+            &[0],
+            2,
+            &tensors,
+            1,
+            1,
+            1,
+            3,
+            1,
+            2,
+            Some((1.0, 1.0)),
+            &[0.1, 0.9],
+        )
+        .unwrap();
+        assert_eq!(generated, vec![0, 1]);
     }
 
     #[test]
