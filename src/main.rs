@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, IsTerminal};
 use std::process;
 use std::vec;
 
@@ -766,6 +766,18 @@ fn apply_repetition_penalty(scores: &mut [f32], repetition_penalty: f64, previou
             *score *= repetition_penalty as f32;
         }
     }
+}
+
+fn generate_sampling_values(count: usize) -> Vec<f64> {
+    let mut state = 0x4d595df4d0f33173u64;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        })
+        .collect()
 }
 
 fn sample_next_token_with_repetition_penalty(
@@ -1595,31 +1607,60 @@ fn main() {
                 process::exit(1);
             }
         };
-        let mut stdin = String::new();
         let random_values = if temperature.is_some() && count > 0 {
-            if let Err(error) = io::stdin().read_to_string(&mut stdin) {
-                eprintln!("failed to read sampling input: {error}");
-                process::exit(1);
-            }
-            match stdin
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| !line.trim().is_empty())
-                .map(|(line_number, line)| {
-                    line.trim().parse::<f64>().map_err(|error| {
-                        anyhow::anyhow!(
-                            "invalid sampling value on line {}: {error}",
-                            line_number + 1
-                        )
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
-            {
-                Ok(values) => values,
-                Err(error) => {
-                    eprintln!("{error}");
-                    process::exit(1);
+            let stdin = io::stdin();
+            if stdin.is_terminal() {
+                generate_sampling_values(count)
+            } else {
+                let mut random_values = Vec::with_capacity(count);
+                let mut lines = stdin.lock().lines();
+                for index in 0..count {
+                    let line = match lines.next() {
+                        Some(Ok(line)) => line,
+                        Some(Err(error)) => {
+                            eprintln!("failed to read sampling input: {error}");
+                            process::exit(1);
+                        }
+                        None => {
+                            if random_values.is_empty() {
+                                random_values = generate_sampling_values(count);
+                                break;
+                            }
+                            eprintln!(
+                                "sampling requires {count} random values, received {}",
+                                random_values.len()
+                            );
+                            process::exit(1);
+                        }
+                    };
+                    let line = line.trim();
+                    if line.is_empty() {
+                        eprintln!(
+                            "invalid sampling value on line {}: value is empty",
+                            index + 1
+                        );
+                        process::exit(1);
+                    }
+                    match line.parse::<f64>() {
+                        Ok(value) => match random_values.len() {
+                            _ if value.is_finite() && (0.0..=1.0).contains(&value) => {
+                                random_values.push(value)
+                            }
+                            _ => {
+                                eprintln!(
+                                    "invalid sampling value on line {}: value must be between 0 and 1",
+                                    index + 1
+                                );
+                                process::exit(1);
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("invalid sampling value on line {}: {error}", index + 1);
+                            process::exit(1);
+                        }
+                    }
                 }
+                random_values
             }
         } else {
             Vec::new()
@@ -1780,6 +1821,20 @@ mod tests {
             sample_next_token_with_repetition_penalty(&[2.0, 1.0], 1.0, 1.0, 2.0, &[0], 0.9,)
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn generated_sampling_values_are_valid_and_unique() {
+        let values = generate_sampling_values(10);
+        assert_eq!(values.len(), 10);
+        assert!(values.iter().all(|&value| (0.0..=1.0).contains(&value)));
+        assert!(
+            values
+                .iter()
+                .skip(1)
+                .enumerate()
+                .all(|(index, &value)| { value != values[index] })
         );
     }
 
