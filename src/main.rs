@@ -769,6 +769,32 @@ fn prefill(
     Ok(PrefillOutput { logits, caches })
 }
 
+fn decode_token(
+    token: usize,
+    position: usize,
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+    caches: &mut [LayerKvCache],
+) -> anyhow::Result<Vec<f32>> {
+    sequence_logits_with_cache(
+        std::slice::from_ref(&token),
+        position,
+        tensors,
+        n_embd,
+        n_head,
+        n_layer,
+        n_positions,
+        n_inner,
+        vocab_size,
+        caches,
+    )
+}
+
 fn sample_next_token(
     scores: &[f32],
     temperature: f64,
@@ -1004,8 +1030,8 @@ fn decode_with_repetition_penalty(
         };
         generated.push(next_id);
         if step + 1 < count {
-            scores = sequence_logits_with_cache(
-                std::slice::from_ref(&next_id),
+            scores = decode_token(
+                next_id,
                 ids.len() + step,
                 tensors,
                 n_embd,
@@ -1823,21 +1849,28 @@ mod tests {
         );
         tensors.insert("h.0.mlp.c_proj.bias".to_string(), tensor(&[2], &[0.0; 2]));
 
-        let mut caches = vec![LayerKvCache::default()];
-        let cached_prompt =
-            sequence_logits_with_cache(&[0, 1], 0, &tensors, 2, 1, 1, 4, 2, 3, &mut caches)
-                .unwrap();
+        let PrefillOutput {
+            logits: cached_prompt,
+            mut caches,
+        } = prefill(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         let full_prompt = sequence_logits(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         assert_close_f32(&cached_prompt, &full_prompt, 1e-5);
         assert_eq!(caches[0].keys.len(), 2);
         assert_eq!(caches[0].values.len(), 2);
 
-        let cached_next =
-            sequence_logits_with_cache(&[2], 2, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
+        let cached_next = decode_token(2, 2, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
         let full_next = sequence_logits(&[0, 1, 2], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         assert_close_f32(&cached_next, &full_next, 1e-5);
         assert_eq!(caches[0].keys.len(), 3);
         assert_eq!(caches[0].values.len(), 3);
+
+        let cached_last = decode_token(0, 3, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
+        let full_last = sequence_logits(&[0, 1, 2, 0], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_last, &full_last, 1e-5);
+        assert_eq!(caches[0].keys.len(), 4);
+        assert_eq!(caches[0].values.len(), 4);
+        assert!(decode_token(1, 4, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).is_err());
+        assert_eq!(caches[0].keys.len(), 4);
     }
 
     #[test]
