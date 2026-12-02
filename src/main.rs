@@ -20,9 +20,113 @@ struct LayerKvCache {
     values: Vec<Vec<f32>>,
 }
 
+#[derive(Clone, Copy)]
+struct ModelConfig {
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+}
+
+struct GenerationContext {
+    config: ModelConfig,
+    caches: Vec<LayerKvCache>,
+    sequence_length: usize,
+    generated_tokens: usize,
+}
+
 struct PrefillOutput {
     logits: Vec<f32>,
     caches: Vec<LayerKvCache>,
+}
+
+impl GenerationContext {
+    fn new(config: ModelConfig) -> anyhow::Result<Self> {
+        if config.n_embd == 0
+            || config.n_head == 0
+            || !config.n_embd.is_multiple_of(config.n_head)
+            || config.n_positions == 0
+            || config.n_inner == 0
+            || config.vocab_size == 0
+        {
+            anyhow::bail!("invalid model configuration for generation context");
+        }
+        Ok(Self {
+            config,
+            caches: (0..config.n_layer)
+                .map(|_| LayerKvCache::default())
+                .collect(),
+            sequence_length: 0,
+            generated_tokens: 0,
+        })
+    }
+
+    fn initialize(
+        &mut self,
+        prompt_length: usize,
+        output: PrefillOutput,
+    ) -> anyhow::Result<Vec<f32>> {
+        if self.sequence_length != 0 || self.generated_tokens != 0 {
+            anyhow::bail!("generation context is already initialized");
+        }
+        if prompt_length == 0 || prompt_length > self.config.n_positions {
+            anyhow::bail!("prompt length is outside the model context");
+        }
+        if output.logits.len() != self.config.vocab_size
+            || output.caches.len() != self.config.n_layer
+            || output.caches.iter().any(|cache| {
+                cache.keys.len() != prompt_length
+                    || cache.values.len() != prompt_length
+                    || cache
+                        .keys
+                        .iter()
+                        .chain(cache.values.iter())
+                        .any(|row| row.len() != self.config.n_embd)
+            })
+        {
+            anyhow::bail!("prefill output cache does not match the model configuration");
+        }
+
+        self.caches = output.caches;
+        self.sequence_length = prompt_length;
+        Ok(output.logits)
+    }
+
+    fn record_decoded_token(&mut self) -> anyhow::Result<()> {
+        let next_length = self
+            .sequence_length
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
+        if self.sequence_length == 0 || next_length > self.config.n_positions {
+            anyhow::bail!("decoded token exceeds the model context");
+        }
+        if self.caches.iter().any(|cache| {
+            cache.keys.len() != next_length
+                || cache.values.len() != next_length
+                || cache
+                    .keys
+                    .iter()
+                    .chain(cache.values.iter())
+                    .any(|row| row.len() != self.config.n_embd)
+        }) {
+            anyhow::bail!("decoded token cache does not match the next sequence position");
+        }
+        self.sequence_length = next_length;
+        Ok(())
+    }
+
+    fn record_generated_token(&mut self) -> anyhow::Result<()> {
+        if self.sequence_length == 0 {
+            anyhow::bail!("generation context has not been initialized");
+        }
+        self.generated_tokens = self
+            .generated_tokens
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("generated token count overflow"))?;
+        Ok(())
+    }
 }
 
 /// Reads every tensor in a safetensors file, with all of its numbers.
@@ -746,24 +850,21 @@ fn sequence_logits_with_cache(
 fn prefill(
     ids: &[usize],
     tensors: &HashMap<String, Tensor>,
-    n_embd: usize,
-    n_head: usize,
-    n_layer: usize,
-    n_positions: usize,
-    n_inner: usize,
-    vocab_size: usize,
+    config: ModelConfig,
 ) -> anyhow::Result<PrefillOutput> {
-    let mut caches: Vec<LayerKvCache> = (0..n_layer).map(|_| LayerKvCache::default()).collect();
+    let mut caches: Vec<LayerKvCache> = (0..config.n_layer)
+        .map(|_| LayerKvCache::default())
+        .collect();
     let logits = sequence_logits_with_cache(
         ids,
         0,
         tensors,
-        n_embd,
-        n_head,
-        n_layer,
-        n_positions,
-        n_inner,
-        vocab_size,
+        config.n_embd,
+        config.n_head,
+        config.n_layer,
+        config.n_positions,
+        config.n_inner,
+        config.vocab_size,
         &mut caches,
     )?;
     Ok(PrefillOutput { logits, caches })
@@ -773,24 +874,19 @@ fn decode_token(
     token: usize,
     position: usize,
     tensors: &HashMap<String, Tensor>,
-    n_embd: usize,
-    n_head: usize,
-    n_layer: usize,
-    n_positions: usize,
-    n_inner: usize,
-    vocab_size: usize,
+    config: ModelConfig,
     caches: &mut [LayerKvCache],
 ) -> anyhow::Result<Vec<f32>> {
     sequence_logits_with_cache(
         std::slice::from_ref(&token),
         position,
         tensors,
-        n_embd,
-        n_head,
-        n_layer,
-        n_positions,
-        n_inner,
-        vocab_size,
+        config.n_embd,
+        config.n_head,
+        config.n_layer,
+        config.n_positions,
+        config.n_inner,
+        config.vocab_size,
         caches,
     )
 }
@@ -986,19 +1082,16 @@ fn decode_with_repetition_penalty(
         return Ok(Vec::new());
     }
 
-    let PrefillOutput {
-        logits: mut scores,
-        mut caches,
-    } = prefill(
-        ids,
-        tensors,
+    let config = ModelConfig {
         n_embd,
         n_head,
         n_layer,
         n_positions,
         n_inner,
         vocab_size,
-    )?;
+    };
+    let mut context = GenerationContext::new(config)?;
+    let mut scores = context.initialize(ids.len(), prefill(ids, tensors, config)?)?;
     let mut generated = Vec::with_capacity(count);
     for step in 0..count {
         let next_id = if let Some((temperature, top_p)) = sampling {
@@ -1029,19 +1122,16 @@ fn decode_with_repetition_penalty(
             best_id
         };
         generated.push(next_id);
+        context.record_generated_token()?;
         if step + 1 < count {
             scores = decode_token(
                 next_id,
-                ids.len() + step,
+                context.sequence_length,
                 tensors,
-                n_embd,
-                n_head,
-                n_layer,
-                n_positions,
-                n_inner,
-                vocab_size,
-                &mut caches,
+                config,
+                &mut context.caches,
             )?;
+            context.record_decoded_token()?;
         }
     }
     Ok(generated)
@@ -1798,15 +1888,70 @@ mod tests {
     #[test]
     fn prefill_initializes_cache_for_variable_prompt_lengths() {
         let tensors = generation_tensors(&[0.0, 1.0]);
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
         for prompt in [&[0][..], &[0, 1][..], &[0, 1, 0][..]] {
-            let output = prefill(prompt, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+            let output = prefill(prompt, &tensors, config).unwrap();
             assert_eq!(output.logits.len(), 2);
             assert_eq!(output.caches.len(), 1);
             assert_eq!(output.caches[0].keys.len(), prompt.len());
             assert_eq!(output.caches[0].values.len(), prompt.len());
         }
-        assert!(prefill(&[], &tensors, 1, 1, 1, 3, 1, 2).is_err());
-        assert!(prefill(&[0, 1, 0, 1], &tensors, 1, 1, 1, 3, 1, 2).is_err());
+        assert!(prefill(&[], &tensors, config).is_err());
+        assert!(prefill(&[0, 1, 0, 1], &tensors, config).is_err());
+    }
+
+    #[test]
+    fn generation_context_tracks_progress_and_isolates_sessions() {
+        let tensors = generation_tensors(&[0.0, 1.0]);
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
+        let mut first = GenerationContext::new(config).unwrap();
+        let mut second = GenerationContext::new(config).unwrap();
+        first
+            .initialize(2, prefill(&[0, 1], &tensors, config).unwrap())
+            .unwrap();
+        second
+            .initialize(1, prefill(&[1], &tensors, config).unwrap())
+            .unwrap();
+
+        assert_eq!(first.sequence_length, 2);
+        assert_eq!(first.generated_tokens, 0);
+        assert_eq!(second.sequence_length, 1);
+        decode_token(
+            0,
+            first.sequence_length,
+            &tensors,
+            config,
+            &mut first.caches,
+        )
+        .unwrap();
+        first.record_decoded_token().unwrap();
+        first.record_generated_token().unwrap();
+
+        assert_eq!(first.sequence_length, 3);
+        assert_eq!(first.generated_tokens, 1);
+        assert_eq!(first.caches[0].keys.len(), 3);
+        assert_eq!(second.sequence_length, 1);
+        assert_eq!(second.generated_tokens, 0);
+        assert_eq!(second.caches[0].keys.len(), 1);
+        assert!(
+            first
+                .initialize(1, prefill(&[0], &tensors, config).unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1849,27 +1994,35 @@ mod tests {
         );
         tensors.insert("h.0.mlp.c_proj.bias".to_string(), tensor(&[2], &[0.0; 2]));
 
+        let config = ModelConfig {
+            n_embd: 2,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 4,
+            n_inner: 2,
+            vocab_size: 3,
+        };
         let PrefillOutput {
             logits: cached_prompt,
             mut caches,
-        } = prefill(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        } = prefill(&[0, 1], &tensors, config).unwrap();
         let full_prompt = sequence_logits(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         assert_close_f32(&cached_prompt, &full_prompt, 1e-5);
         assert_eq!(caches[0].keys.len(), 2);
         assert_eq!(caches[0].values.len(), 2);
 
-        let cached_next = decode_token(2, 2, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
+        let cached_next = decode_token(2, 2, &tensors, config, &mut caches).unwrap();
         let full_next = sequence_logits(&[0, 1, 2], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         assert_close_f32(&cached_next, &full_next, 1e-5);
         assert_eq!(caches[0].keys.len(), 3);
         assert_eq!(caches[0].values.len(), 3);
 
-        let cached_last = decode_token(0, 3, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).unwrap();
+        let cached_last = decode_token(0, 3, &tensors, config, &mut caches).unwrap();
         let full_last = sequence_logits(&[0, 1, 2, 0], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
         assert_close_f32(&cached_last, &full_last, 1e-5);
         assert_eq!(caches[0].keys.len(), 4);
         assert_eq!(caches[0].values.len(), 4);
-        assert!(decode_token(1, 4, &tensors, 2, 1, 1, 4, 2, 3, &mut caches).is_err());
+        assert!(decode_token(1, 4, &tensors, config, &mut caches).is_err());
         assert_eq!(caches[0].keys.len(), 4);
     }
 
