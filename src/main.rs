@@ -20,6 +20,11 @@ struct LayerKvCache {
     values: Vec<Vec<f32>>,
 }
 
+struct PrefillOutput {
+    logits: Vec<f32>,
+    caches: Vec<LayerKvCache>,
+}
+
 /// Reads every tensor in a safetensors file, with all of its numbers.
 fn load_tensors(path: &str) -> anyhow::Result<HashMap<String, Tensor>> {
     let file = fs::read(path).map_err(|error| anyhow::anyhow!("failed to read {path}: {error}"))?;
@@ -738,6 +743,32 @@ fn sequence_logits_with_cache(
         .ok_or_else(|| anyhow::anyhow!("model produced no logits"))
 }
 
+fn prefill(
+    ids: &[usize],
+    tensors: &HashMap<String, Tensor>,
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+    n_positions: usize,
+    n_inner: usize,
+    vocab_size: usize,
+) -> anyhow::Result<PrefillOutput> {
+    let mut caches: Vec<LayerKvCache> = (0..n_layer).map(|_| LayerKvCache::default()).collect();
+    let logits = sequence_logits_with_cache(
+        ids,
+        0,
+        tensors,
+        n_embd,
+        n_head,
+        n_layer,
+        n_positions,
+        n_inner,
+        vocab_size,
+        &mut caches,
+    )?;
+    Ok(PrefillOutput { logits, caches })
+}
+
 fn sample_next_token(
     scores: &[f32],
     temperature: f64,
@@ -929,10 +960,11 @@ fn decode_with_repetition_penalty(
         return Ok(Vec::new());
     }
 
-    let mut caches: Vec<LayerKvCache> = (0..n_layer).map(|_| LayerKvCache::default()).collect();
-    let mut scores = sequence_logits_with_cache(
+    let PrefillOutput {
+        logits: mut scores,
+        mut caches,
+    } = prefill(
         ids,
-        0,
         tensors,
         n_embd,
         n_head,
@@ -940,7 +972,6 @@ fn decode_with_repetition_penalty(
         n_positions,
         n_inner,
         vocab_size,
-        &mut caches,
     )?;
     let mut generated = Vec::with_capacity(count);
     for step in 0..count {
@@ -1736,6 +1767,20 @@ mod tests {
         let tensors = generation_tensors(&[0.0, 1.0]);
         let generated = decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
         assert_eq!(generated, vec![1, 1]);
+    }
+
+    #[test]
+    fn prefill_initializes_cache_for_variable_prompt_lengths() {
+        let tensors = generation_tensors(&[0.0, 1.0]);
+        for prompt in [&[0][..], &[0, 1][..], &[0, 1, 0][..]] {
+            let output = prefill(prompt, &tensors, 1, 1, 1, 3, 1, 2).unwrap();
+            assert_eq!(output.logits.len(), 2);
+            assert_eq!(output.caches.len(), 1);
+            assert_eq!(output.caches[0].keys.len(), prompt.len());
+            assert_eq!(output.caches[0].values.len(), prompt.len());
+        }
+        assert!(prefill(&[], &tensors, 1, 1, 1, 3, 1, 2).is_err());
+        assert!(prefill(&[0, 1, 0, 1], &tensors, 1, 1, 1, 3, 1, 2).is_err());
     }
 
     #[test]
