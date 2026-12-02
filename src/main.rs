@@ -20,7 +20,7 @@ struct LayerKvCache {
     values: Vec<Vec<f32>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ModelConfig {
     n_embd: usize,
     n_head: usize,
@@ -126,6 +126,146 @@ impl GenerationContext {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("generated token count overflow"))?;
         Ok(())
+    }
+}
+
+struct GenerationOptions<'a> {
+    max_new_tokens: usize,
+    eos_token_id: Option<usize>,
+    sampling: Option<(f64, f64)>,
+    repetition_penalty: f64,
+    random_values: &'a [f64],
+}
+
+struct InferenceRuntime<'a> {
+    tensors: &'a HashMap<String, Tensor>,
+    config: ModelConfig,
+}
+
+impl<'a> InferenceRuntime<'a> {
+    fn new(tensors: &'a HashMap<String, Tensor>, config: ModelConfig) -> Self {
+        Self { tensors, config }
+    }
+
+    fn validate_context(&self, context: &GenerationContext) -> anyhow::Result<()> {
+        if context.config != self.config {
+            anyhow::bail!("generation context does not match the runtime model configuration");
+        }
+        Ok(())
+    }
+
+    fn prefill(
+        &self,
+        context: &mut GenerationContext,
+        tokens: &[usize],
+    ) -> anyhow::Result<Vec<f32>> {
+        self.validate_context(context)?;
+        context.initialize(tokens.len(), prefill(tokens, self.tensors, self.config)?)
+    }
+
+    fn decode(&self, context: &mut GenerationContext, token: usize) -> anyhow::Result<Vec<f32>> {
+        self.validate_context(context)?;
+        if context.sequence_length == 0 {
+            anyhow::bail!("generation context has not been initialized");
+        }
+        let logits = decode_token(
+            token,
+            context.sequence_length,
+            self.tensors,
+            self.config,
+            &mut context.caches,
+        )?;
+        context.record_decoded_token()?;
+        Ok(logits)
+    }
+
+    fn generate(
+        &self,
+        context: &mut GenerationContext,
+        prompt: &[usize],
+        options: GenerationOptions<'_>,
+    ) -> anyhow::Result<Vec<usize>> {
+        self.validate_context(context)?;
+        if !options.repetition_penalty.is_finite() || options.repetition_penalty < 1.0 {
+            anyhow::bail!("repetition_penalty must be a finite number greater than or equal to 1");
+        }
+        let total_length = prompt
+            .len()
+            .checked_add(options.max_new_tokens)
+            .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
+        if total_length > self.config.n_positions {
+            anyhow::bail!(
+                "prompt and generated tokens need {total_length} positions, exceeding n_positions={}",
+                self.config.n_positions
+            );
+        }
+        if options.max_new_tokens > 0 && prompt.is_empty() {
+            anyhow::bail!("input IDs must not be empty when generating tokens");
+        }
+        if options.sampling.is_some() && options.random_values.len() < options.max_new_tokens {
+            anyhow::bail!(
+                "sampling requires {} random values, received {}",
+                options.max_new_tokens,
+                options.random_values.len()
+            );
+        }
+        if options
+            .eos_token_id
+            .is_some_and(|token_id| token_id >= self.config.vocab_size)
+        {
+            anyhow::bail!(
+                "eos_token_id is outside vocab_size={}",
+                self.config.vocab_size
+            );
+        }
+        if options.max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut scores = self.prefill(context, prompt)?;
+        let mut generated = Vec::with_capacity(options.max_new_tokens);
+        for step in 0..options.max_new_tokens {
+            let next_id = if let Some((temperature, top_p)) = options.sampling {
+                let mut previous_ids = prompt.to_vec();
+                previous_ids.extend_from_slice(&generated);
+                sample_next_token_with_repetition_penalty(
+                    &scores,
+                    temperature,
+                    top_p,
+                    options.repetition_penalty,
+                    &previous_ids,
+                    options.random_values[step],
+                )?
+            } else {
+                if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
+                    anyhow::bail!("model produced empty or non-finite logits");
+                }
+                let mut penalized_scores = scores.clone();
+                let mut previous_ids = prompt.to_vec();
+                previous_ids.extend_from_slice(&generated);
+                apply_repetition_penalty(
+                    &mut penalized_scores,
+                    options.repetition_penalty,
+                    &previous_ids,
+                );
+                let mut best_id = 0;
+                for token_id in 1..penalized_scores.len() {
+                    if penalized_scores[token_id] > penalized_scores[best_id] {
+                        best_id = token_id;
+                    }
+                }
+                best_id
+            };
+            generated.push(next_id);
+            context.record_generated_token()?;
+            if options.eos_token_id == Some(next_id) {
+                break;
+            }
+            if step + 1 < options.max_new_tokens {
+                scores = self.decode(context, next_id)?;
+            }
+        }
+        Ok(generated)
     }
 }
 
@@ -891,6 +1031,7 @@ fn decode_token(
     )
 }
 
+#[cfg(test)]
 fn sample_next_token(
     scores: &[f32],
     temperature: f64,
@@ -1013,128 +1154,27 @@ fn sample_next_token_with_repetition_penalty(
     Ok(last_token)
 }
 
+#[cfg(test)]
 fn decode(
     ids: &[usize],
     count: usize,
     tensors: &HashMap<String, Tensor>,
-    n_embd: usize,
-    n_head: usize,
-    n_layer: usize,
-    n_positions: usize,
-    n_inner: usize,
-    vocab_size: usize,
+    config: ModelConfig,
     sampling: Option<(f64, f64)>,
     random_values: &[f64],
 ) -> anyhow::Result<Vec<usize>> {
-    decode_with_repetition_penalty(
-        ids,
-        count,
-        tensors,
-        n_embd,
-        n_head,
-        n_layer,
-        n_positions,
-        n_inner,
-        vocab_size,
-        sampling,
-        1.0,
-        random_values,
-    )
-}
-
-fn decode_with_repetition_penalty(
-    ids: &[usize],
-    count: usize,
-    tensors: &HashMap<String, Tensor>,
-    n_embd: usize,
-    n_head: usize,
-    n_layer: usize,
-    n_positions: usize,
-    n_inner: usize,
-    vocab_size: usize,
-    sampling: Option<(f64, f64)>,
-    repetition_penalty: f64,
-    random_values: &[f64],
-) -> anyhow::Result<Vec<usize>> {
-    if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
-        anyhow::bail!("repetition_penalty must be a finite number greater than or equal to 1");
-    }
-    let total_length = ids
-        .len()
-        .checked_add(count)
-        .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
-    if total_length > n_positions {
-        anyhow::bail!(
-            "prompt and generated tokens need {total_length} positions, exceeding n_positions={n_positions}"
-        );
-    }
-    if count > 0 && ids.is_empty() {
-        anyhow::bail!("input IDs must not be empty when generating tokens");
-    }
-    if sampling.is_some() && random_values.len() < count {
-        anyhow::bail!(
-            "sampling requires {count} random values, received {}",
-            random_values.len()
-        );
-    }
-
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let config = ModelConfig {
-        n_embd,
-        n_head,
-        n_layer,
-        n_positions,
-        n_inner,
-        vocab_size,
-    };
     let mut context = GenerationContext::new(config)?;
-    let mut scores = context.initialize(ids.len(), prefill(ids, tensors, config)?)?;
-    let mut generated = Vec::with_capacity(count);
-    for step in 0..count {
-        let next_id = if let Some((temperature, top_p)) = sampling {
-            let mut previous_ids = ids.to_vec();
-            previous_ids.extend_from_slice(&generated);
-            sample_next_token_with_repetition_penalty(
-                &scores,
-                temperature,
-                top_p,
-                repetition_penalty,
-                &previous_ids,
-                random_values[step],
-            )?
-        } else {
-            if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
-                anyhow::bail!("model produced empty or non-finite logits");
-            }
-            let mut penalized_scores = scores.clone();
-            let mut previous_ids = ids.to_vec();
-            previous_ids.extend_from_slice(&generated);
-            apply_repetition_penalty(&mut penalized_scores, repetition_penalty, &previous_ids);
-            let mut best_id = 0;
-            for token_id in 1..penalized_scores.len() {
-                if penalized_scores[token_id] > penalized_scores[best_id] {
-                    best_id = token_id;
-                }
-            }
-            best_id
-        };
-        generated.push(next_id);
-        context.record_generated_token()?;
-        if step + 1 < count {
-            scores = decode_token(
-                next_id,
-                context.sequence_length,
-                tensors,
-                config,
-                &mut context.caches,
-            )?;
-            context.record_decoded_token()?;
-        }
-    }
-    Ok(generated)
+    InferenceRuntime::new(tensors, config).generate(
+        &mut context,
+        ids,
+        GenerationOptions {
+            max_new_tokens: count,
+            eos_token_id: None,
+            sampling,
+            repetition_penalty: 1.0,
+            random_values,
+        },
+    )
 }
 
 fn layer_norm(input: &[f32], weight: &Tensor, bias: &Tensor) -> Vec<f32> {
@@ -1683,70 +1723,86 @@ fn main() {
                 process::exit(1);
             }
         };
-        let (count, temperature, top_p, repetition_penalty) = match fs::read(tokens_path)
-            .map_err(|error| anyhow::anyhow!("failed to read tokens file {tokens_path}: {error}"))
-            .and_then(|bytes| {
-                let tokens: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|error| {
-                        anyhow::anyhow!("invalid tokens JSON in {tokens_path}: {error}")
-                    })?;
-                let count = tokens["count"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("tokens field count must be a nonnegative integer")
-                    })?;
-                let temperature = tokens
-                    .get("temperature")
-                    .map(|value| {
-                        value.as_f64().ok_or_else(|| {
-                            anyhow::anyhow!("tokens field temperature must be a number")
-                        })
-                    })
-                    .transpose()?;
-                let top_p = if temperature.is_some() {
-                    tokens
-                        .get("top_p")
+        let (count, temperature, top_p, repetition_penalty, eos_token_id) =
+            match fs::read(tokens_path)
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to read tokens file {tokens_path}: {error}")
+                })
+                .and_then(|bytes| {
+                    let tokens: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|error| {
+                            anyhow::anyhow!("invalid tokens JSON in {tokens_path}: {error}")
+                        })?;
+                    let count = tokens["count"]
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("tokens field count must be a nonnegative integer")
+                        })?;
+                    let eos_token_id = match tokens.get("eos_token_id") {
+                        Some(value) if !value.is_null() => Some(
+                            value
+                                .as_u64()
+                                .and_then(|value| usize::try_from(value).ok())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "tokens field eos_token_id must be a nonnegative integer"
+                                    )
+                                })?,
+                        ),
+                        _ => None,
+                    };
+                    let temperature = tokens
+                        .get("temperature")
                         .map(|value| {
                             value.as_f64().ok_or_else(|| {
-                                anyhow::anyhow!("tokens field top_p must be a number")
+                                anyhow::anyhow!("tokens field temperature must be a number")
+                            })
+                        })
+                        .transpose()?;
+                    let top_p = if temperature.is_some() {
+                        tokens
+                            .get("top_p")
+                            .map(|value| {
+                                value.as_f64().ok_or_else(|| {
+                                    anyhow::anyhow!("tokens field top_p must be a number")
+                                })
+                            })
+                            .transpose()?
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let repetition_penalty = tokens
+                        .get("repetition_penalty")
+                        .map(|value| {
+                            value.as_f64().ok_or_else(|| {
+                                anyhow::anyhow!("tokens field repetition_penalty must be a number")
                             })
                         })
                         .transpose()?
-                        .unwrap_or(1.0)
-                } else {
-                    1.0
-                };
-                let repetition_penalty = tokens
-                    .get("repetition_penalty")
-                    .map(|value| {
-                        value.as_f64().ok_or_else(|| {
-                            anyhow::anyhow!("tokens field repetition_penalty must be a number")
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(1.0);
-                if let Some(temperature) = temperature {
-                    if !temperature.is_finite() || temperature <= 0.0 {
-                        anyhow::bail!("temperature must be finite and greater than zero");
+                        .unwrap_or(1.0);
+                    if let Some(temperature) = temperature {
+                        if !temperature.is_finite() || temperature <= 0.0 {
+                            anyhow::bail!("temperature must be finite and greater than zero");
+                        }
+                        if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
+                            anyhow::bail!("top_p must be in the range (0, 1]");
+                        }
                     }
-                    if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
-                        anyhow::bail!("top_p must be in the range (0, 1]");
+                    if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
+                        anyhow::bail!(
+                            "repetition_penalty must be a finite number greater than or equal to 1"
+                        );
                     }
+                    Ok((count, temperature, top_p, repetition_penalty, eos_token_id))
+                }) {
+                Ok(options) => options,
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
                 }
-                if !repetition_penalty.is_finite() || repetition_penalty < 1.0 {
-                    anyhow::bail!(
-                        "repetition_penalty must be a finite number greater than or equal to 1"
-                    );
-                }
-                Ok((count, temperature, top_p, repetition_penalty))
-            }) {
-            Ok(options) => options,
-            Err(error) => {
-                eprintln!("{error}");
-                process::exit(1);
-            }
-        };
+            };
         let tensors = match load_tensors(model_path) {
             Ok(tensors) => tensors,
             Err(error) => {
@@ -1812,19 +1868,31 @@ fn main() {
         } else {
             Vec::new()
         };
-        let result = match decode_with_repetition_penalty(
-            &ids,
-            count,
-            &tensors,
+        let config = ModelConfig {
             n_embd,
             n_head,
             n_layer,
             n_positions,
             n_inner,
             vocab_size,
-            temperature.map(|value| (value, top_p)),
-            repetition_penalty,
-            &random_values,
+        };
+        let mut context = match GenerationContext::new(config) {
+            Ok(context) => context,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        };
+        let result = match InferenceRuntime::new(&tensors, config).generate(
+            &mut context,
+            &ids,
+            GenerationOptions {
+                max_new_tokens: count,
+                eos_token_id,
+                sampling: temperature.map(|value| (value, top_p)),
+                repetition_penalty,
+                random_values: &random_values,
+            },
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -1881,8 +1949,82 @@ mod tests {
     #[test]
     fn greedy_decode_updates_logits_after_each_generated_token() {
         let tensors = generation_tensors(&[0.0, 1.0]);
-        let generated = decode(&[0], 2, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
+        let generated = decode(&[0], 2, &tensors, config, None, &[]).unwrap();
         assert_eq!(generated, vec![1, 1]);
+    }
+
+    #[test]
+    fn inference_runtime_stops_at_eos_without_decoding_it() {
+        let tensors = generation_tensors(&[0.0, 1.0]);
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
+        let runtime = InferenceRuntime::new(&tensors, config);
+        let mut context = GenerationContext::new(config).unwrap();
+        let mut uninitialized_context = GenerationContext::new(config).unwrap();
+        assert!(runtime.decode(&mut uninitialized_context, 0).is_err());
+        assert!(uninitialized_context.caches[0].keys.is_empty());
+        let generated = runtime
+            .generate(
+                &mut context,
+                &[0],
+                GenerationOptions {
+                    max_new_tokens: 2,
+                    eos_token_id: Some(1),
+                    sampling: None,
+                    repetition_penalty: 1.0,
+                    random_values: &[],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(generated, vec![1]);
+        assert_eq!(context.generated_tokens, 1);
+        assert_eq!(context.sequence_length, 1);
+        assert_eq!(context.caches[0].keys.len(), 1);
+        assert!(
+            runtime
+                .generate(
+                    &mut GenerationContext::new(config).unwrap(),
+                    &[0],
+                    GenerationOptions {
+                        max_new_tokens: 1,
+                        eos_token_id: Some(config.vocab_size),
+                        sampling: None,
+                        repetition_penalty: 1.0,
+                        random_values: &[],
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            runtime
+                .generate(
+                    &mut GenerationContext::new(config).unwrap(),
+                    &[0],
+                    GenerationOptions {
+                        max_new_tokens: 3,
+                        eos_token_id: None,
+                        sampling: None,
+                        repetition_penalty: 1.0,
+                        random_values: &[],
+                    },
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -2057,7 +2199,15 @@ mod tests {
     #[test]
     fn greedy_decode_chooses_lower_token_id_when_scores_tie() {
         let tensors = generation_tensors(&[1.0, 1.0]);
-        let generated = decode(&[1], 1, &tensors, 1, 1, 1, 3, 1, 2, None, &[]).unwrap();
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
+        let generated = decode(&[1], 1, &tensors, config, None, &[]).unwrap();
         assert_eq!(generated, vec![0]);
     }
 
@@ -2115,20 +2265,15 @@ mod tests {
     #[test]
     fn sampled_decode_consumes_one_random_value_per_token() {
         let tensors = generation_tensors(&[1.0, 1.0]);
-        let generated = decode(
-            &[0],
-            2,
-            &tensors,
-            1,
-            1,
-            1,
-            3,
-            1,
-            2,
-            Some((1.0, 1.0)),
-            &[0.1, 0.9],
-        )
-        .unwrap();
+        let config = ModelConfig {
+            n_embd: 1,
+            n_head: 1,
+            n_layer: 1,
+            n_positions: 3,
+            n_inner: 1,
+            vocab_size: 2,
+        };
+        let generated = decode(&[0], 2, &tensors, config, Some((1.0, 1.0)), &[0.1, 0.9]).unwrap();
         assert_eq!(generated, vec![0, 1]);
     }
 
