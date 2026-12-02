@@ -115,14 +115,6 @@ tests. Integration tests automatically run
 compiled Rust executable, and compare stdout JSON using an absolute tolerance of
 `1e-4`. No network access is required.
 
-The unit tests also compare deterministic two-layer GPT-2-shaped logits from a
-full-prefix forward pass against prefill followed by one-token cached decoding.
-They cover several prompt lengths, every decode step through the context limit,
-and each layer's cache length. Comparisons use an absolute tolerance of `1e-5`;
-the current synthetic fixture measured a maximum absolute difference of `0`.
-Real checkpoints may exhibit small floating-point roundoff differences because
-of operation ordering.
-
 To generate fixture files for manual inspection:
 
 ```powershell

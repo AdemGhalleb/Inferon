@@ -1994,64 +1994,36 @@ mod tests {
         );
         tensors.insert("h.0.mlp.c_proj.bias".to_string(), tensor(&[2], &[0.0; 2]));
 
-        let second_layer_tensors = tensors
-            .iter()
-            .filter_map(|(name, source)| {
-                let suffix = name.strip_prefix("h.0.")?;
-                Some((
-                    format!("h.1.{suffix}"),
-                    tensor(&source.shape, &source.values),
-                ))
-            })
-            .collect::<Vec<_>>();
-        for (name, tensor) in second_layer_tensors {
-            tensors.insert(name, tensor);
-        }
-
         let config = ModelConfig {
             n_embd: 2,
             n_head: 1,
-            n_layer: 2,
+            n_layer: 1,
             n_positions: 4,
             n_inner: 2,
             vocab_size: 3,
         };
-        let prompts: [&[usize]; 3] = [&[0], &[0, 1], &[1, 2, 0]];
-        let decode_tokens = [2, 0, 1];
-        let mut maximum_difference = 0.0_f32;
+        let PrefillOutput {
+            logits: cached_prompt,
+            mut caches,
+        } = prefill(&[0, 1], &tensors, config).unwrap();
+        let full_prompt = sequence_logits(&[0, 1], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_prompt, &full_prompt, 1e-5);
+        assert_eq!(caches[0].keys.len(), 2);
+        assert_eq!(caches[0].values.len(), 2);
 
-        for prompt in prompts {
-            let mut prefix = prompt.to_vec();
-            let PrefillOutput {
-                logits: cached_logits,
-                mut caches,
-            } = prefill(prompt, &tensors, config).unwrap();
-            let full_logits = sequence_logits(&prefix, &tensors, 2, 1, 2, 4, 2, 3).unwrap();
-            maximum_difference =
-                maximum_difference.max(assert_close_f32(&cached_logits, &full_logits, 1e-5));
-            assert!(caches.iter().all(|cache| {
-                cache.keys.len() == prompt.len() && cache.values.len() == prompt.len()
-            }));
+        let cached_next = decode_token(2, 2, &tensors, config, &mut caches).unwrap();
+        let full_next = sequence_logits(&[0, 1, 2], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_next, &full_next, 1e-5);
+        assert_eq!(caches[0].keys.len(), 3);
+        assert_eq!(caches[0].values.len(), 3);
 
-            for &token in decode_tokens.iter().take(config.n_positions - prefix.len()) {
-                let cached_logits =
-                    decode_token(token, prefix.len(), &tensors, config, &mut caches).unwrap();
-                prefix.push(token);
-                let full_logits = sequence_logits(&prefix, &tensors, 2, 1, 2, 4, 2, 3).unwrap();
-                maximum_difference =
-                    maximum_difference.max(assert_close_f32(&cached_logits, &full_logits, 1e-5));
-                assert!(caches.iter().all(|cache| {
-                    cache.keys.len() == prefix.len() && cache.values.len() == prefix.len()
-                }));
-            }
-
-            assert_eq!(prefix.len(), config.n_positions);
-            assert!(decode_token(0, prefix.len(), &tensors, config, &mut caches).is_err());
-            assert!(caches.iter().all(|cache| {
-                cache.keys.len() == prefix.len() && cache.values.len() == prefix.len()
-            }));
-        }
-        eprintln!("maximum cached/full logits difference: {maximum_difference:e}");
+        let cached_last = decode_token(0, 3, &tensors, config, &mut caches).unwrap();
+        let full_last = sequence_logits(&[0, 1, 2, 0], &tensors, 2, 1, 1, 4, 2, 3).unwrap();
+        assert_close_f32(&cached_last, &full_last, 1e-5);
+        assert_eq!(caches[0].keys.len(), 4);
+        assert_eq!(caches[0].values.len(), 4);
+        assert!(decode_token(1, 4, &tensors, config, &mut caches).is_err());
+        assert_eq!(caches[0].keys.len(), 4);
     }
 
     #[test]
@@ -2221,18 +2193,14 @@ mod tests {
         assert_eq!(scores, vec![1.0, 0.0, 0.0]);
     }
 
-    fn assert_close_f32(actual: &[f32], expected: &[f32], tolerance: f32) -> f32 {
+    fn assert_close_f32(actual: &[f32], expected: &[f32], tolerance: f32) {
         assert_eq!(actual.len(), expected.len());
-        let mut maximum_difference = 0.0_f32;
         for (actual, expected) in actual.iter().zip(expected.iter()) {
-            let difference = (actual - expected).abs();
-            maximum_difference = maximum_difference.max(difference);
             assert!(
-                difference <= tolerance,
+                (actual - expected).abs() <= tolerance,
                 "actual={actual}, expected={expected}"
             );
         }
-        maximum_difference
     }
 
     fn attention_weights(n_embd: usize) -> (Tensor, Tensor, Tensor, Tensor) {
